@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.local.v380lite"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.local.v380lite"
