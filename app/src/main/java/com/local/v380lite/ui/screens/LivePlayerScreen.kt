@@ -119,12 +119,14 @@ fun LivePlayerScreen(
         camera.buildRtspUrl(lensIndex = activeLens, highQuality = highQuality)
     }
 
-    val exoPlayer = remember(context) {
+val exoPlayer = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferForPlaybackMs(250)
-            .setBufferForPlaybackAfterRebufferMs(500)
-            .setMinBufferMs(500)
-            .setMaxBufferMs(2000)
+            .setBufferDurationsMs(
+                500,
+                2000,
+                250,
+                500
+            )
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
