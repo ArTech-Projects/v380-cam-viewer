@@ -122,10 +122,10 @@ fun LivePlayerScreen(
 val exoPlayer = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
+                1000,
+                5000,
                 500,
-                2000,
-                250,
-                500
+                1000
             )
             .build()
         ExoPlayer.Builder(context)
@@ -155,12 +155,13 @@ val exoPlayer = remember(context) {
         }
     }
 
-    LaunchedEffect(rtspUrl, transport, reconnectNonce) {
+LaunchedEffect(rtspUrl, transport, reconnectNonce) {
         isBuffering = true
         errorText = null
         val mediaSource = RtspMediaSource.Factory()
             .setForceUseRtpTcp(transport == TransportProtocol.TCP)
-            .setTimeoutMs(6000L)
+            .setUserAgent("VLC/3.0.20 LibVLC/3.0.20")
+            .setTimeoutMs(10000L)
             .createMediaSource(MediaItem.fromUri(rtspUrl))
         exoPlayer.setMediaSource(mediaSource)
         exoPlayer.prepare()
