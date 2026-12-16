@@ -242,7 +242,12 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce) {
                     }
                 }
             }
-
+            Text(
+                text = "URL: $rtspUrl",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
             // Transport, Quality & Dual-Lens Switcher Row
             Row(
                 modifier = Modifier
