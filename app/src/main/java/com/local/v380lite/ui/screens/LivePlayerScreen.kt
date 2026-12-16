@@ -2,6 +2,7 @@ package com.local.v380lite.ui.screens
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Environment
@@ -10,6 +11,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.PixelCopy
 import android.view.SurfaceView
+import android.view.ViewGroup
 import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -64,14 +66,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.rtsp.RtspMediaSource
-import androidx.media3.ui.PlayerView
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
 import com.local.v380lite.data.CameraConfig
 import com.local.v380lite.data.CameraType
 import com.local.v380lite.data.PtzPreset
@@ -87,7 +85,6 @@ import java.util.Date
 import java.util.Locale
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
-@OptIn(UnstableApi::class)
 @Composable
 fun LivePlayerScreen(
     camera: CameraConfig,
@@ -113,60 +110,67 @@ fun LivePlayerScreen(
     // Accidental-Touch Protection: locked by default
     var isPtzLocked by remember { mutableStateOf(true) }
     var isRecording by remember { mutableStateOf(false) }
-    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    var vlcLayoutRef by remember { mutableStateOf<VLCVideoLayout?>(null) }
 
     val rtspUrl = remember(camera, activeLens, highQuality) {
         camera.buildRtspUrl(lensIndex = activeLens, highQuality = highQuality)
     }
 
-val exoPlayer = remember(context) {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                1000,
-                5000,
-                500,
-                1000
-            )
-            .build()
-        ExoPlayer.Builder(context)
-            .setLoadControl(loadControl)
-            .build()
-    }
+val libVlc = remember(context) {
+    LibVLC(
+        context,
+        arrayListOf(
+            "--network-caching=300",
+            "--rtsp-frame-buffer-size=500000"
+        )
+    )
+}
+val vlcPlayer = remember(libVlc) {
+    VlcMediaPlayer(libVlc)
+}
 
-    DisposableEffect(exoPlayer) {
-        val listener = object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_READY) {
-                    errorText = null
-                }
+DisposableEffect(vlcPlayer, libVlc) {
+    val listener = VlcMediaPlayer.EventListener { event ->
+        when (event.type) {
+            VlcMediaPlayer.Event.Opening,
+            VlcMediaPlayer.Event.Buffering -> {
+                isBuffering = true
             }
-
-            override fun onPlayerError(error: PlaybackException) {
+            VlcMediaPlayer.Event.Playing -> {
                 isBuffering = false
-                errorText = error.localizedMessage ?: "RTSP playback error"
+                errorText = null
+            }
+            VlcMediaPlayer.Event.EncounteredError -> {
+                isBuffering = false
+                errorText = "Unable to open RTSP stream"
             }
         }
-        exoPlayer.addListener(listener)
-        onDispose {
-            recorder.stopRecording()
-            exoPlayer.removeListener(listener)
-            exoPlayer.release()
-        }
     }
+    vlcPlayer.setEventListener(listener)
+    onDispose {
+        recorder.stopRecording()
+        vlcPlayer.stop()
+        vlcPlayer.detachViews()
+        vlcPlayer.setEventListener(null)
+        vlcPlayer.release()
+        libVlc.release()
+    }
+}
 
-LaunchedEffect(rtspUrl, transport, reconnectNonce) {
-        isBuffering = true
-        errorText = null
-        val mediaSource = RtspMediaSource.Factory()
-            .setForceUseRtpTcp(transport == TransportProtocol.TCP)
-            .setUserAgent("VLC/3.0.20 LibVLC/3.0.20")
-            .setTimeoutMs(10000L)
-            .createMediaSource(MediaItem.fromUri(rtspUrl))
-        exoPlayer.setMediaSource(mediaSource)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
+    val layout = vlcLayoutRef ?: return@LaunchedEffect
+    isBuffering = true
+    errorText = null
+    vlcPlayer.detachViews()
+    vlcPlayer.attachViews(layout, null, false, false)
+    val media = Media(libVlc, Uri.parse(rtspUrl))
+    if (transport == TransportProtocol.TCP) {
+        media.addOption(":rtsp-tcp")
     }
+    vlcPlayer.media = media
+    media.release()
+    vlcPlayer.play()
+}
 
     Scaffold(
         topBar = {
@@ -209,21 +213,21 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce) {
                     .background(Color.Black),
                 contentAlignment = Alignment.Center
             ) {
-                AndroidView(
+                 AndroidView(
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            useController = false
-                            player = exoPlayer
-                            playerViewRef = this
+                        VLCVideoLayout(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            vlcLayoutRef = this
                         }
                     },
                     update = { view ->
-                        view.player = exoPlayer
-                        playerViewRef = view
+                        vlcLayoutRef = view
                     },
                     modifier = Modifier.fillMaxSize()
                 )
-
                 if (isBuffering) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
@@ -312,7 +316,7 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce) {
             ) {
                 OutlinedButton(
                     onClick = {
-                        captureSnapshot(context, playerViewRef, camera.name)
+                        captureSnapshot(context, vlcLayoutRef, camera.name)
                     },
                     modifier = Modifier.weight(1f)
                 ) {
@@ -427,10 +431,10 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce) {
 
 private fun captureSnapshot(
     context: Context,
-    playerView: PlayerView?,
+    vlcLayout: VLCVideoLayout?,
     cameraName: String
 ) {
-    val surfaceView = playerView?.videoSurfaceView as? SurfaceView
+    val surfaceView = findFirstSurfaceView(vlcLayout)
     if (surfaceView == null || surfaceView.width <= 0 || surfaceView.height <= 0) {
         Toast.makeText(context, "Video frame not ready", Toast.LENGTH_SHORT).show()
         return
@@ -457,6 +461,18 @@ private fun captureSnapshot(
         },
         Handler(Looper.getMainLooper())
     )
+}
+
+private fun findFirstSurfaceView(view: android.view.View?): SurfaceView? {
+    if (view == null) return null
+    if (view is SurfaceView) return view
+    if (view is ViewGroup) {
+        for (i in 0 until view.childCount) {
+            val found = findFirstSurfaceView(view.getChildAt(i))
+            if (found != null) return found
+        }
+    }
+    return null
 }
 
 private fun saveBitmapToGalleryOrApp(context: Context, bitmap: Bitmap, fileName: String): Boolean {
