@@ -32,6 +32,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.local.v380lite.data.CameraConfig
 import com.local.v380lite.data.CameraType
+import java.util.UUID
 
 @Composable
 fun CameraFormDialog(
@@ -44,6 +45,15 @@ fun CameraFormDialog(
     var name by remember(initialCamera) { mutableStateOf(initialCamera?.name ?: "") }
     var ipAddress by remember(initialCamera, prefilledIp) {
         mutableStateOf(prefilledIp ?: initialCamera?.ipAddress ?: "")
+    }
+    var wanHost by remember(initialCamera) {
+        mutableStateOf(initialCamera?.wanHost ?: "")
+    }
+    var wanRtspPort by remember(initialCamera) {
+        mutableStateOf(initialCamera?.wanRtspPort?.toString() ?: "")
+    }
+    var wanOnvifPort by remember(initialCamera) {
+        mutableStateOf(initialCamera?.wanOnvifPort?.toString() ?: "")
     }
     var rtspPort by remember(initialCamera) {
         mutableStateOf((initialCamera?.rtspPort ?: 554).toString())
@@ -97,8 +107,8 @@ fun CameraFormDialog(
                     OutlinedTextField(
                         value = ipAddress,
                         onValueChange = { ipAddress = it },
-                        label = { Text("IP Address") },
-                        placeholder = { Text("192.168.1.100") },
+                        label = { Text("LAN IP Address") },
+                        placeholder = { Text("192.168.254.100") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -126,6 +136,45 @@ fun CameraFormDialog(
                         value = onvifPort,
                         onValueChange = { onvifPort = it.filter(Char::isDigit) },
                         label = { Text("ONVIF Port") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Text(
+                    text = "WAN / Remote Access (Optional)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = wanHost,
+                    onValueChange = { wanHost = it },
+                    label = { Text("Public IP or DDNS (Optional)") },
+                    placeholder = { Text("mycam.ddns.net") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = wanRtspPort,
+                        onValueChange = { wanRtspPort = it.filter(Char::isDigit) },
+                        label = { Text("WAN RTSP Port") },
+                        placeholder = { Text("554") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = wanOnvifPort,
+                        onValueChange = { wanOnvifPort = it.filter(Char::isDigit) },
+                        label = { Text("WAN ONVIF Port") },
+                        placeholder = { Text("8899") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.weight(1f)
@@ -196,9 +245,12 @@ fun CameraFormDialog(
                 enabled = isValid,
                 onClick = {
                     val saved = CameraConfig(
-                        id = initialCamera?.id ?: java.util.UUID.randomUUID().toString(),
+                        id = initialCamera?.id ?: UUID.randomUUID().toString(),
                         name = name.trim(),
                         ipAddress = ipAddress.trim(),
+                        wanHost = wanHost.trim(),
+                        wanRtspPort = wanRtspPort.toIntOrNull(),
+                        wanOnvifPort = wanOnvifPort.toIntOrNull(),
                         rtspPort = rtspPort.toIntOrNull() ?: 554,
                         onvifPort = onvifPort.toIntOrNull() ?: 8899,
                         username = username.trim(),
