@@ -28,6 +28,9 @@ data class CameraConfig(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val ipAddress: String,
+    val wanHost: String = "",
+    val wanRtspPort: Int? = null,
+    val wanOnvifPort: Int? = null,
     val rtspPort: Int = 554,
     val onvifPort: Int = 8899,
     val username: String = "admin",
@@ -38,7 +41,34 @@ data class CameraConfig(
     val preferredTransport: TransportProtocol = TransportProtocol.TCP,
     val presets: List<PtzPreset> = emptyList()
 ) {
-    fun buildRtspUrl(lensIndex: Int = 1, highQuality: Boolean = false): String {
+    fun effectiveHost(preferWan: Boolean = false): String {
+        val trimmedWan = wanHost.trim()
+        return if (preferWan && trimmedWan.isNotBlank()) trimmedWan else ipAddress.trim()
+    }
+
+    fun effectiveRtspPort(preferWan: Boolean = false): Int {
+        return if (preferWan && wanHost.trim().isNotBlank() && wanRtspPort != null) {
+            wanRtspPort
+        } else {
+            rtspPort
+        }
+    }
+
+    fun effectiveOnvifPort(preferWan: Boolean = false): Int {
+        return if (preferWan && wanHost.trim().isNotBlank() && wanOnvifPort != null) {
+            wanOnvifPort
+        } else {
+            onvifPort
+        }
+    }
+
+    fun buildRtspUrl(
+        lensIndex: Int = 1,
+        highQuality: Boolean = false,
+        preferWan: Boolean = false
+    ): String {
+        val host = effectiveHost(preferWan)
+        val port = effectiveRtspPort(preferWan)
         val rawPath = when {
             lensIndex == 2 && cameraType == CameraType.DUAL_LENS -> {
                 customLens2RtspPath.trim().ifBlank {
@@ -64,7 +94,7 @@ data class CameraConfig(
             ""
         }
 
-        return "rtsp://$authPrefix$ipAddress:$rtspPort/$rawPath"
+        return "rtsp://$authPrefix$host:$port/$rawPath"
     }
 }
 
