@@ -3,6 +3,8 @@ package com.local.v380lite.ui.screens
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -110,6 +112,10 @@ fun LivePlayerScreen(
     val onvifClient = remember { OnvifClient() }
     val recorder = remember { RtspRecorder() }
 
+    val useWanEndpoint = remember(context, camera.wanHost) {
+        camera.wanHost.isNotBlank() && !isConnectedToLocalWiFi(context)
+    }
+
     var activeLens by remember { mutableIntStateOf(1) }
     var cropMode by remember { mutableStateOf(DualLensCropMode.FULL) }
     var highQuality by remember { mutableStateOf(false) }
@@ -119,18 +125,24 @@ fun LivePlayerScreen(
     var isBuffering by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    // Pinch-to-zoom & pan state
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffsetX by remember { mutableFloatStateOf(0f) }
     var panOffsetY by remember { mutableFloatStateOf(0f) }
 
-    // Accidental-Touch Protection: locked by default
     var isPtzLocked by remember { mutableStateOf(true) }
     var isRecording by remember { mutableStateOf(false) }
     var vlcLayoutRef by remember { mutableStateOf<VLCVideoLayout?>(null) }
 
-    val rtspUrl = remember(camera, activeLens, highQuality) {
-        camera.buildRtspUrl(lensIndex = activeLens, highQuality = highQuality)
+    val activeHost = remember(camera, useWanEndpoint) {
+        camera.effectiveHost(preferWan = useWanEndpoint)
+    }
+
+    val rtspUrl = remember(camera, activeLens, highQuality, useWanEndpoint) {
+        camera.buildRtspUrl(
+            lensIndex = activeLens,
+            highQuality = highQuality,
+            preferWan = useWanEndpoint
+        )
     }
 
     val libVlc = remember(context) {
@@ -203,7 +215,6 @@ fun LivePlayerScreen(
         media.release()
         vlcPlayer.play()
 
-        // Fallback so spinner never stays stuck if Vout/Time events are silent
         delay(2500L)
         if (vlcPlayer.isPlaying) {
             isBuffering = false
@@ -222,7 +233,7 @@ fun LivePlayerScreen(
                     Column {
                         Text(camera.name, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "${camera.ipAddress} • ${transport.displayName}",
+                            text = "$activeHost • ${transport.displayName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -258,7 +269,6 @@ fun LivePlayerScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(if (expandedView) 8.dp else 12.dp)
         ) {
-            // Video Viewport with pinch-to-zoom, pan, double-tap reset, and dual-lens crop
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -361,7 +371,6 @@ fun LivePlayerScreen(
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
 
-            // Transport, Quality & Dual-Lens Switcher Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -416,7 +425,6 @@ fun LivePlayerScreen(
                 }
             }
 
-            // Dual-lens stacked frame crop helper (Both / Top / Bottom)
             if (camera.cameraType == CameraType.DUAL_LENS) {
                 Row(
                     modifier = Modifier
@@ -440,7 +448,6 @@ fun LivePlayerScreen(
                 }
             }
 
-            // Snapshot & Record Action Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -509,7 +516,6 @@ fun LivePlayerScreen(
                 }
             }
 
-            // ONVIF PTZ Controls & Presets Bar
             PtzControlPanel(
                 isLocked = isPtzLocked,
                 onToggleLock = { locked -> isPtzLocked = locked },
@@ -517,19 +523,19 @@ fun LivePlayerScreen(
                 compactMode = expandedView,
                 onMoveStart = { x, y ->
                     scope.launch {
-                        onvifClient.continuousMove(camera, x, y).onFailure {
+                        onvifClient.continuousMove(camera, x, y, preferWan = useWanEndpoint).onFailure {
                             Toast.makeText(context, "PTZ move failed: ${it.message}", Toast.LENGTH_SHORT).show()
                         }
                     }
                 },
                 onMoveStop = {
                     scope.launch {
-                        onvifClient.stop(camera)
+                        onvifClient.stop(camera, preferWan = useWanEndpoint)
                     }
                 },
                 onAddPreset = { label ->
                     scope.launch {
-                        onvifClient.setPreset(camera, label)
+                        onvifClient.setPreset(camera, label, preferWan = useWanEndpoint)
                             .onSuccess { token ->
                                 onAddPreset(PtzPreset(token = token, name = label))
                                 Toast.makeText(context, "Saved preset: $label", Toast.LENGTH_SHORT).show()
@@ -541,7 +547,7 @@ fun LivePlayerScreen(
                 },
                 onGotoPreset = { preset ->
                     scope.launch {
-                        onvifClient.gotoPreset(camera, preset.token)
+                        onvifClient.gotoPreset(camera, preset.token, preferWan = useWanEndpoint)
                             .onSuccess {
                                 Toast.makeText(context, "Moving to ${preset.name}", Toast.LENGTH_SHORT).show()
                             }
@@ -555,7 +561,7 @@ fun LivePlayerScreen(
                 },
                 onDeletePreset = { preset ->
                     scope.launch {
-                        onvifClient.removePreset(camera, preset.token)
+                        onvifClient.removePreset(camera, preset.token, preferWan = useWanEndpoint)
                         onDeletePreset(preset.token)
                     }
                 }
@@ -564,6 +570,15 @@ fun LivePlayerScreen(
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
+}
+
+private fun isConnectedToLocalWiFi(context: Context): Boolean {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return true
+    val activeNetwork = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
 }
 
 private fun captureSnapshot(
