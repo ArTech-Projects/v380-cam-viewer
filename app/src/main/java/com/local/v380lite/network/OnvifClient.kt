@@ -23,10 +23,11 @@ class OnvifClient {
     suspend fun continuousMove(
         camera: CameraConfig,
         xVelocity: Float,
-        yVelocity: Float
+        yVelocity: Float,
+        preferWan: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera)
+            val token = resolveProfileToken(camera, preferWan)
             val body = """
                 <tptz:ContinuousMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
                     <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
@@ -37,6 +38,7 @@ class OnvifClient {
             """.trimIndent()
             sendSoapWithFallback(
                 camera = camera,
+                preferWan = preferWan,
                 paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove",
                 bodyXml = body
@@ -45,9 +47,12 @@ class OnvifClient {
         }
     }
 
-    suspend fun stop(camera: CameraConfig): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun stop(
+        camera: CameraConfig,
+        preferWan: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera)
+            val token = resolveProfileToken(camera, preferWan)
             val body = """
                 <tptz:Stop xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
                     <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
@@ -57,6 +62,7 @@ class OnvifClient {
             """.trimIndent()
             sendSoapWithFallback(
                 camera = camera,
+                preferWan = preferWan,
                 paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/Stop",
                 bodyXml = body
@@ -65,74 +71,91 @@ class OnvifClient {
         }
     }
 
-    suspend fun setPreset(camera: CameraConfig, presetName: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val token = resolveProfileToken(camera)
-                val body = """
-                    <tptz:SetPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
-                        <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
-                        <tptz:PresetName>${escapeXml(presetName)}</tptz:PresetName>
-                    </tptz:SetPreset>
-                """.trimIndent()
-                val response = sendSoapWithFallback(
-                    camera = camera,
-                    paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
-                    soapAction = "http://www.onvif.org/ver20/ptz/wsdl/SetPreset",
-                    bodyXml = body
-                )
-                extractTagValue(response, "PresetToken")
-                    ?: extractTagValue(response, "token")
-                    ?: throw IllegalStateException("Camera did not return a PresetToken.")
-            }
+    suspend fun setPreset(
+        camera: CameraConfig,
+        presetName: String,
+        preferWan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = resolveProfileToken(camera, preferWan)
+            val body = """
+                <tptz:SetPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
+                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:PresetName>${escapeXml(presetName)}</tptz:PresetName>
+                </tptz:SetPreset>
+            """.trimIndent()
+            val response = sendSoapWithFallback(
+                camera = camera,
+                preferWan = preferWan,
+                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                soapAction = "http://www.onvif.org/ver20/ptz/wsdl/SetPreset",
+                bodyXml = body
+            )
+            extractTagValue(response, "PresetToken")
+                ?: extractTagValue(response, "token")
+                ?: throw IllegalStateException("Camera did not return a PresetToken.")
         }
+    }
 
-    suspend fun gotoPreset(camera: CameraConfig, presetToken: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val token = resolveProfileToken(camera)
-                val body = """
-                    <tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
-                        <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
-                        <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
-                    </tptz:GotoPreset>
-                """.trimIndent()
-                sendSoapWithFallback(
-                    camera = camera,
-                    paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
-                    soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
-                    bodyXml = body
-                )
-                Unit
-            }
+    suspend fun gotoPreset(
+        camera: CameraConfig,
+        presetToken: String,
+        preferWan: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = resolveProfileToken(camera, preferWan)
+            val body = """
+                <tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
+                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
+                    <tptz:Speed>
+                        <tt:PanTilt x="0.5" y="0.5"/>
+                    </tptz:Speed>
+                </tptz:GotoPreset>
+            """.trimIndent()
+            sendSoapWithFallback(
+                camera = camera,
+                preferWan = preferWan,
+                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
+                bodyXml = body
+            )
+            Unit
         }
+    }
 
-    suspend fun removePreset(camera: CameraConfig, presetToken: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val token = resolveProfileToken(camera)
-                val body = """
-                    <tptz:RemovePreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
-                        <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
-                        <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
-                    </tptz:RemovePreset>
-                """.trimIndent()
-                sendSoapWithFallback(
-                    camera = camera,
-                    paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
-                    soapAction = "http://www.onvif.org/ver20/ptz/wsdl/RemovePreset",
-                    bodyXml = body
-                )
-                Unit
-            }
+    suspend fun removePreset(
+        camera: CameraConfig,
+        presetToken: String,
+        preferWan: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = resolveProfileToken(camera, preferWan)
+            val body = """
+                <tptz:RemovePreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
+                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
+                </tptz:RemovePreset>
+            """.trimIndent()
+            sendSoapWithFallback(
+                camera = camera,
+                preferWan = preferWan,
+                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                soapAction = "http://www.onvif.org/ver20/ptz/wsdl/RemovePreset",
+                bodyXml = body
+            )
+            Unit
         }
+    }
 
-    private fun resolveProfileToken(camera: CameraConfig): String {
-        profileTokenCache[camera.id]?.let { return it }
+    private fun resolveProfileToken(camera: CameraConfig, preferWan: Boolean): String {
+        val cacheKey = "${camera.id}_${if (preferWan) "wan" else "lan"}"
+        profileTokenCache[cacheKey]?.let { return it }
         val body = """<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>"""
         val token = try {
             val response = sendSoapWithFallback(
                 camera = camera,
+                preferWan = preferWan,
                 paths = listOf("/onvif/media_service", "/onvif/device_service", "/onvif/Media"),
                 soapAction = "http://www.onvif.org/ver10/media/wsdl/GetProfiles",
                 bodyXml = body
@@ -143,24 +166,27 @@ class OnvifClient {
         } catch (_: Exception) {
             "Profile_1"
         }
-        profileTokenCache[camera.id] = token
+        profileTokenCache[cacheKey] = token
         return token
     }
 
     private fun sendSoapWithFallback(
         camera: CameraConfig,
+        preferWan: Boolean,
         paths: List<String>,
         soapAction: String,
         bodyXml: String
     ): String {
-        val ports = linkedSetOf(camera.onvifPort, 80)
+        val host = camera.effectiveHost(preferWan)
+        val primaryPort = camera.effectiveOnvifPort(preferWan)
+        val ports = linkedSetOf(primaryPort, 80)
         var lastError: Exception? = null
 
         for (port in ports) {
             for (path in paths) {
                 try {
                     return executeSoapRequest(
-                        ip = camera.ipAddress,
+                        ip = host,
                         port = port,
                         path = path,
                         username = camera.username,
