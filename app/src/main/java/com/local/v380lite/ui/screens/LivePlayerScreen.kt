@@ -2,8 +2,8 @@ package com.local.v380lite.ui.screens
 
 import android.content.ContentValues
 import android.content.Context
-import android.net.Uri
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -11,10 +11,12 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.PixelCopy
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
-import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,7 +35,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
@@ -55,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,22 +67,27 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.Media
-import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
-import org.videolan.libvlc.util.VLCVideoLayout
 import com.local.v380lite.data.CameraConfig
 import com.local.v380lite.data.CameraType
+import com.local.v380lite.data.DualLensCropMode
 import com.local.v380lite.data.PtzPreset
 import com.local.v380lite.data.TransportProtocol
 import com.local.v380lite.network.OnvifClient
 import com.local.v380lite.network.RtspRecorder
 import com.local.v380lite.ui.components.PtzControlPanel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -101,11 +111,18 @@ fun LivePlayerScreen(
     val recorder = remember { RtspRecorder() }
 
     var activeLens by remember { mutableIntStateOf(1) }
+    var cropMode by remember { mutableStateOf(DualLensCropMode.FULL) }
     var highQuality by remember { mutableStateOf(false) }
+    var expandedView by remember { mutableStateOf(false) }
     var transport by remember(camera.id) { mutableStateOf(camera.preferredTransport) }
     var reconnectNonce by remember { mutableIntStateOf(0) }
     var isBuffering by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
+
+    // Pinch-to-zoom & pan state
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panOffsetX by remember { mutableFloatStateOf(0f) }
+    var panOffsetY by remember { mutableFloatStateOf(0f) }
 
     // Accidental-Touch Protection: locked by default
     var isPtzLocked by remember { mutableStateOf(true) }
@@ -116,61 +133,87 @@ fun LivePlayerScreen(
         camera.buildRtspUrl(lensIndex = activeLens, highQuality = highQuality)
     }
 
-val libVlc = remember(context) {
-    LibVLC(
-        context,
-        arrayListOf(
-            "--network-caching=300",
-            "--rtsp-frame-buffer-size=500000"
+    val libVlc = remember(context) {
+        LibVLC(
+            context,
+            arrayListOf(
+                "--network-caching=300",
+                "--rtsp-frame-buffer-size=500000"
+            )
         )
-    )
-}
-val vlcPlayer = remember(libVlc) {
-    VlcMediaPlayer(libVlc)
-}
+    }
+    val vlcPlayer = remember(libVlc) {
+        VlcMediaPlayer(libVlc)
+    }
 
-DisposableEffect(vlcPlayer, libVlc) {
-    val listener = VlcMediaPlayer.EventListener { event ->
-        when (event.type) {
-            VlcMediaPlayer.Event.Opening,
-            VlcMediaPlayer.Event.Buffering -> {
-                isBuffering = true
-            }
-            VlcMediaPlayer.Event.Playing -> {
-                isBuffering = false
-                errorText = null
-            }
-            VlcMediaPlayer.Event.EncounteredError -> {
-                isBuffering = false
-                errorText = "Unable to open RTSP stream"
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    DisposableEffect(vlcPlayer, libVlc) {
+        val listener = VlcMediaPlayer.EventListener { event ->
+            mainHandler.post {
+                when (event.type) {
+                    VlcMediaPlayer.Event.Opening -> {
+                        isBuffering = true
+                    }
+                    VlcMediaPlayer.Event.Buffering -> {
+                        if (event.buffering >= 100f || vlcPlayer.isPlaying) {
+                            isBuffering = false
+                        }
+                    }
+                    VlcMediaPlayer.Event.Playing,
+                    VlcMediaPlayer.Event.Vout,
+                    VlcMediaPlayer.Event.TimeChanged,
+                    VlcMediaPlayer.Event.PositionChanged -> {
+                        isBuffering = false
+                        errorText = null
+                    }
+                    VlcMediaPlayer.Event.EncounteredError -> {
+                        isBuffering = false
+                        errorText = "Unable to open RTSP stream"
+                    }
+                }
             }
         }
+        vlcPlayer.setEventListener(listener)
+        onDispose {
+            recorder.stopRecording()
+            vlcPlayer.stop()
+            vlcPlayer.detachViews()
+            vlcPlayer.setEventListener(null)
+            vlcPlayer.release()
+            libVlc.release()
+        }
     }
-    vlcPlayer.setEventListener(listener)
-    onDispose {
-        recorder.stopRecording()
-        vlcPlayer.stop()
-        vlcPlayer.detachViews()
-        vlcPlayer.setEventListener(null)
-        vlcPlayer.release()
-        libVlc.release()
-    }
-}
 
-LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
-    val layout = vlcLayoutRef ?: return@LaunchedEffect
-    isBuffering = true
-    errorText = null
-    vlcPlayer.detachViews()
-    vlcPlayer.attachViews(layout, null, false, false)
-    val media = Media(libVlc, Uri.parse(rtspUrl))
-    if (transport == TransportProtocol.TCP) {
-        media.addOption(":rtsp-tcp")
+    LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
+        val layout = vlcLayoutRef ?: return@LaunchedEffect
+        isBuffering = true
+        errorText = null
+        zoomScale = 1f
+        panOffsetX = 0f
+        panOffsetY = 0f
+
+        vlcPlayer.detachViews()
+        vlcPlayer.attachViews(layout, null, false, false)
+        val media = Media(libVlc, Uri.parse(rtspUrl))
+        if (transport == TransportProtocol.TCP) {
+            media.addOption(":rtsp-tcp")
+        }
+        vlcPlayer.media = media
+        media.release()
+        vlcPlayer.play()
+
+        // Fallback so spinner never stays stuck if Vout/Time events are silent
+        delay(2500L)
+        if (vlcPlayer.isPlaying) {
+            isBuffering = false
+        }
     }
-    vlcPlayer.media = media
-    media.release()
-    vlcPlayer.play()
-}
+
+    val cropScaleY = when (cropMode) {
+        DualLensCropMode.FULL -> 1f
+        DualLensCropMode.TOP, DualLensCropMode.BOTTOM -> 2f
+    }
 
     Scaffold(
         topBar = {
@@ -191,6 +234,16 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { expandedView = !expandedView }) {
+                        Icon(
+                            imageVector = if (expandedView) {
+                                Icons.Default.CloseFullscreen
+                            } else {
+                                Icons.Default.OpenInFull
+                            },
+                            contentDescription = if (expandedView) "Compact View" else "Expand View"
+                        )
+                    }
                     IconButton(onClick = { reconnectNonce++ }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Reconnect")
                     }
@@ -203,17 +256,48 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(if (expandedView) 8.dp else 12.dp)
         ) {
-            // Video Viewport (Zero swipe/drag gestures attached)
+            // Video Viewport with pinch-to-zoom, pan, double-tap reset, and dual-lens crop
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .background(Color.Black),
+                    .then(
+                        if (expandedView) {
+                            Modifier.height(340.dp)
+                        } else {
+                            Modifier.aspectRatio(4f / 3f)
+                        }
+                    )
+                    .background(Color.Black)
+                    .clipToBounds()
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                zoomScale = 1f
+                                panOffsetX = 0f
+                                panOffsetY = 0f
+                            }
+                        )
+                    }
+                    .pointerInput(cropMode) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val nextScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                            zoomScale = nextScale
+                            if (nextScale <= 1.01f) {
+                                panOffsetX = 0f
+                                panOffsetY = 0f
+                            } else {
+                                val maxX = (size.width * (nextScale - 1f)) / 2f
+                                val maxY = (size.height * (nextScale - 1f)) / 2f
+                                panOffsetX = (panOffsetX + pan.x).coerceIn(-maxX, maxX)
+                                panOffsetY = (panOffsetY + pan.y).coerceIn(-maxY, maxY)
+                            }
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                 AndroidView(
+                AndroidView(
                     factory = { ctx ->
                         VLCVideoLayout(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
@@ -226,10 +310,33 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                     update = { view ->
                         vlcLayoutRef = view
                     },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale * cropScaleY
+                            translationX = panOffsetX
+                            translationY = panOffsetY
+                        }
                 )
+
                 if (isBuffering) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+
+                if (zoomScale > 1.05f) {
+                    OutlinedButton(
+                        onClick = {
+                            zoomScale = 1f
+                            panOffsetX = 0f
+                            panOffsetY = 0f
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Text("${"%.1f".format(zoomScale)}x • Reset")
+                    }
                 }
 
                 errorText?.let { err ->
@@ -246,12 +353,14 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                     }
                 }
             }
+
             Text(
                 text = "URL: $rtspUrl",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
+
             // Transport, Quality & Dual-Lens Switcher Row
             Row(
                 modifier = Modifier
@@ -304,6 +413,30 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                         },
                         label = { Text(transport.displayName) }
                     )
+                }
+            }
+
+            // Dual-lens stacked frame crop helper (Both / Top / Bottom)
+            if (camera.cameraType == CameraType.DUAL_LENS) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "View Split:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    DualLensCropMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = cropMode == mode,
+                            onClick = { cropMode = mode },
+                            label = { Text(mode.displayName) }
+                        )
+                    }
                 }
             }
 
@@ -381,6 +514,7 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                 isLocked = isPtzLocked,
                 onToggleLock = { locked -> isPtzLocked = locked },
                 presets = camera.presets,
+                compactMode = expandedView,
                 onMoveStart = { x, y ->
                     scope.launch {
                         onvifClient.continuousMove(camera, x, y).onFailure {
@@ -408,6 +542,9 @@ LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
                 onGotoPreset = { preset ->
                     scope.launch {
                         onvifClient.gotoPreset(camera, preset.token)
+                            .onSuccess {
+                                Toast.makeText(context, "Moving to ${preset.name}", Toast.LENGTH_SHORT).show()
+                            }
                             .onFailure {
                                 Toast.makeText(context, "GotoPreset failed: ${it.message}", Toast.LENGTH_SHORT).show()
                             }
@@ -463,7 +600,7 @@ private fun captureSnapshot(
     )
 }
 
-private fun findFirstSurfaceView(view: android.view.View?): SurfaceView? {
+private fun findFirstSurfaceView(view: View?): SurfaceView? {
     if (view == null) return null
     if (view is SurfaceView) return view
     if (view is ViewGroup) {
