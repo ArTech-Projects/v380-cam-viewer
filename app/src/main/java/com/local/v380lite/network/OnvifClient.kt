@@ -37,7 +37,7 @@ class OnvifClient {
             """.trimIndent()
             sendSoapWithFallback(
                 camera = camera,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service"),
+                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove",
                 bodyXml = body
             )
@@ -57,7 +57,7 @@ class OnvifClient {
             """.trimIndent()
             sendSoapWithFallback(
                 camera = camera,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service"),
+                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/Stop",
                 bodyXml = body
             )
@@ -77,11 +77,12 @@ class OnvifClient {
                 """.trimIndent()
                 val response = sendSoapWithFallback(
                     camera = camera,
-                    paths = listOf("/onvif/ptz_service", "/onvif/device_service"),
+                    paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                     soapAction = "http://www.onvif.org/ver20/ptz/wsdl/SetPreset",
                     bodyXml = body
                 )
                 extractTagValue(response, "PresetToken")
+                    ?: extractTagValue(response, "token")
                     ?: throw IllegalStateException("Camera did not return a PresetToken.")
             }
         }
@@ -98,7 +99,7 @@ class OnvifClient {
                 """.trimIndent()
                 sendSoapWithFallback(
                     camera = camera,
-                    paths = listOf("/onvif/ptz_service", "/onvif/device_service"),
+                    paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                     soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
                     bodyXml = body
                 )
@@ -118,7 +119,7 @@ class OnvifClient {
                 """.trimIndent()
                 sendSoapWithFallback(
                     camera = camera,
-                    paths = listOf("/onvif/ptz_service", "/onvif/device_service"),
+                    paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
                     soapAction = "http://www.onvif.org/ver20/ptz/wsdl/RemovePreset",
                     bodyXml = body
                 )
@@ -132,11 +133,13 @@ class OnvifClient {
         val token = try {
             val response = sendSoapWithFallback(
                 camera = camera,
-                paths = listOf("/onvif/media_service", "/onvif/device_service"),
+                paths = listOf("/onvif/media_service", "/onvif/device_service", "/onvif/Media"),
                 soapAction = "http://www.onvif.org/ver10/media/wsdl/GetProfiles",
                 bodyXml = body
             )
-            extractAttributeValue(response, "Profiles", "token") ?: "Profile_1"
+            extractAttributeValue(response, "Profiles", "token")
+                ?: extractAttributeValue(response, "Profile", "token")
+                ?: "Profile_1"
         } catch (_: Exception) {
             "Profile_1"
         }
