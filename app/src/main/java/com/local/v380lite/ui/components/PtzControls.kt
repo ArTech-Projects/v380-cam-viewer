@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.local.v380lite.data.PtzPreset
 
@@ -83,10 +84,11 @@ fun PtzControlPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = if (compactMode) 6.dp else 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -106,9 +108,9 @@ fun PtzControlPanel(
                         )
                         Text(
                             text = if (isLocked) {
-                                "Unlock to move & save presets (tap preset to jump)"
+                                "Unlock to move & edit presets"
                             } else {
-                                "Hold arrows to pan/tilt • Tap preset to jump"
+                                "Hold arrows to pan/tilt"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -314,7 +316,7 @@ private fun HoldMoveButton(
     icon: ImageVector,
     contentDescription: String,
     enabled: Boolean,
-    sizeDp: androidx.compose.ui.unit.Dp,
+    sizeDp: Dp,
     onPressStart: () -> Unit,
     onPressEnd: () -> Unit
 ) {
