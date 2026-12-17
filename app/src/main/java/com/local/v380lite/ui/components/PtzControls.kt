@@ -62,7 +62,8 @@ fun PtzControlPanel(
     onAddPreset: (String) -> Unit,
     onGotoPreset: (PtzPreset) -> Unit,
     onRenamePreset: (PtzPreset, String) -> Unit,
-    onDeletePreset: (PtzPreset) -> Unit
+    onDeletePreset: (PtzPreset) -> Unit,
+    compactMode: Boolean = false
 ) {
     var showAddPresetDialog by remember { mutableStateOf(false) }
     var editingPreset by remember { mutableStateOf<PtzPreset?>(null) }
@@ -70,10 +71,9 @@ fun PtzControlPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = if (compactMode) 12.dp else 16.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compactMode) 8.dp else 12.dp)
     ) {
-        // Lock / Unlock Header
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(14.dp),
@@ -82,7 +82,7 @@ fun PtzControlPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = if (compactMode) 6.dp else 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -106,9 +106,9 @@ fun PtzControlPanel(
                         )
                         Text(
                             text = if (isLocked) {
-                                "Unlock to enable directional & preset edits"
+                                "Unlock to move & save presets (tap preset to jump)"
                             } else {
-                                "Hold arrows to pan/tilt"
+                                "Hold arrows to pan/tilt • Tap preset to jump"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -122,7 +122,6 @@ fun PtzControlPanel(
             }
         }
 
-        // Presets Bar (One-tap GotoPreset works anytime; + Add / long-press edit respect lock or quick-add)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -157,7 +156,7 @@ fun PtzControlPanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    items(presets, key = { it.token }) { preset ->
+                    items(presets, key = { "${it.token}_${it.name}" }) { preset ->
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(10.dp),
@@ -179,13 +178,14 @@ fun PtzControlPanel(
             }
         }
 
-        // Hold-to-move Directional Pad
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (isLocked) 0.4f else 1f),
             contentAlignment = Alignment.Center
         ) {
+            val buttonSize = if (compactMode) 46.dp else 54.dp
+            val horizontalGap = if (compactMode) 28.dp else 36.dp
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -194,17 +194,19 @@ fun PtzControlPanel(
                     icon = Icons.Default.KeyboardArrowUp,
                     contentDescription = "Tilt Up",
                     enabled = !isLocked,
+                    sizeDp = buttonSize,
                     onPressStart = { onMoveStart(0f, 0.5f) },
                     onPressEnd = onMoveStop
                 )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(36.dp),
+                    horizontalArrangement = Arrangement.spacedBy(horizontalGap),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     HoldMoveButton(
                         icon = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
                         contentDescription = "Pan Left",
                         enabled = !isLocked,
+                        sizeDp = buttonSize,
                         onPressStart = { onMoveStart(-0.5f, 0f) },
                         onPressEnd = onMoveStop
                     )
@@ -212,6 +214,7 @@ fun PtzControlPanel(
                         icon = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = "Pan Right",
                         enabled = !isLocked,
+                        sizeDp = buttonSize,
                         onPressStart = { onMoveStart(0.5f, 0f) },
                         onPressEnd = onMoveStop
                     )
@@ -220,6 +223,7 @@ fun PtzControlPanel(
                     icon = Icons.Default.KeyboardArrowDown,
                     contentDescription = "Tilt Down",
                     enabled = !isLocked,
+                    sizeDp = buttonSize,
                     onPressStart = { onMoveStart(0f, -0.5f) },
                     onPressEnd = onMoveStop
                 )
@@ -310,13 +314,14 @@ private fun HoldMoveButton(
     icon: ImageVector,
     contentDescription: String,
     enabled: Boolean,
+    sizeDp: androidx.compose.ui.unit.Dp,
     onPressStart: () -> Unit,
     onPressEnd: () -> Unit
 ) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(54.dp)
+            .size(sizeDp)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .pointerInput(enabled) {
@@ -337,7 +342,7 @@ private fun HoldMoveButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.size(30.dp)
+            modifier = Modifier.size(28.dp)
         )
     }
 }
