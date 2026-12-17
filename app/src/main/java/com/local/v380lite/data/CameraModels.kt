@@ -13,6 +13,12 @@ enum class TransportProtocol(val displayName: String) {
     UDP("UDP")
 }
 
+enum class DualLensCropMode(val displayName: String) {
+    FULL("Both"),
+    TOP("Top"),
+    BOTTOM("Bottom")
+}
+
 data class PtzPreset(
     val token: String,
     val name: String
