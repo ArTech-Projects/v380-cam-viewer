@@ -592,7 +592,7 @@ fun LivePlayerScreen(
                                         val message = if (saved != null) {
                                             "Saved clip: ${saved.name}"
                                         } else {
-                                            "No video frames captured"
+                                            "No video frames recorded"
                                         }
                                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                     }
@@ -650,7 +650,7 @@ fun LivePlayerScreen(
                     scope.launch {
                         onvifClient.gotoPreset(targetCamera, preset.token, preferWan = useWanEndpoint)
                             .onSuccess {
-                                Toast.makeText(context, "Moving to ${preset.name}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Sent preset: ${preset.name}", Toast.LENGTH_SHORT).show()
                             }
                             .onFailure {
                                 Toast.makeText(context, "GotoPreset failed: ${it.message}", Toast.LENGTH_SHORT).show()
