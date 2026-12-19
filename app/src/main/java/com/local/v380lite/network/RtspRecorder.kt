@@ -19,11 +19,10 @@ import java.net.Socket
 import java.net.URI
 import java.nio.ByteBuffer
 import java.security.MessageDigest
-import java.security.SecureRandom
 
 /**
- * Lightweight pure-Kotlin RTSP-over-TCP H.264 recorder that muxes incoming NALUs
- * directly into a standard MP4 file via Android's MediaMuxer.
+ * Pure-Kotlin RTSP-over-TCP H.264/H.265 recorder that muxes incoming NALUs
+ * directly into a playable MP4 file via Android's MediaMuxer.
  */
 class RtspRecorder {
 
@@ -51,6 +50,9 @@ class RtspRecorder {
             var videoTrackIndex = -1
             var socket: Socket? = null
             var savedFile: File? = null
+            var sampleCount = 0
+            var firstPtsUs = -1L
+            var lastPtsUs = 0L
 
             try {
                 val uri = URI(rtspUrl)
@@ -90,7 +92,7 @@ class RtspRecorder {
                     throw IllegalStateException("RTSP DESCRIBE failed: HTTP ${describeResp.statusCode}")
                 }
 
-                val sdp = parseH264Sdp(describeResp.body, cleanUrl)
+                val sdp = parseVideoSdp(describeResp.body, cleanUrl)
                 val setupUrl = sdp.controlUrl
                 if (wwwAuthChallenge != null) {
                     authHeader = buildAuthHeader(wwwAuthChallenge, "SETUP", setupUrl, username, password)
@@ -120,30 +122,67 @@ class RtspRecorder {
                     throw IllegalStateException("RTSP PLAY failed: HTTP ${playResp.statusCode}")
                 }
 
-                // Prepare MediaMuxer once we have SPS/PPS
+                val isHevc = sdp.isHevc
                 var sps: ByteArray? = sdp.sps
                 var pps: ByteArray? = sdp.pps
+                var vps: ByteArray? = sdp.vps
+                var width = sdp.width ?: 1280
+                var height = sdp.height ?: 720
                 var startTimestampRtp: Long = -1L
                 val fuBuffer = ByteArrayOutputStream()
                 var collectingFu = false
+                var fuIsKeyFrame = false
                 val bufferInfo = MediaCodec.BufferInfo()
 
                 fun tryStartMuxer() {
-                    if (muxerStarted || sps == null || pps == null) return
-                    val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
-                    format.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + sps!!))
-                    format.setByteBuffer("csd-1", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + pps!!))
-                    muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                    videoTrackIndex = muxer!!.addTrack(format)
-                    muxer!!.start()
-                    muxerStarted = true
+                    if (muxerStarted) return
+                    if (isHevc) {
+                        if (vps == null || sps == null || pps == null) return
+                        parseHevcDimensions(sps!!)?.let { (w, h) ->
+                            width = w
+                            height = h
+                        }
+                        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
+                        val csd = ByteArrayOutputStream().apply {
+                            write(byteArrayOf(0, 0, 0, 1))
+                            write(vps!!)
+                            write(byteArrayOf(0, 0, 0, 1))
+                            write(sps!!)
+                            write(byteArrayOf(0, 0, 0, 1))
+                            write(pps!!)
+                        }.toByteArray()
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
+                        outputFile.parentFile?.mkdirs()
+                        muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        videoTrackIndex = muxer!!.addTrack(format)
+                        muxer!!.start()
+                        muxerStarted = true
+                    } else {
+                        if (sps == null || pps == null) return
+                        parseAvcDimensions(sps!!)?.let { (w, h) ->
+                            width = w
+                            height = h
+                        }
+                        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + sps!!))
+                        format.setByteBuffer("csd-1", ByteBuffer.wrap(byteArrayOf(0, 0, 0, 1) + pps!!))
+                        outputFile.parentFile?.mkdirs()
+                        muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        videoTrackIndex = muxer!!.addTrack(format)
+                        muxer!!.start()
+                        muxerStarted = true
+                    }
                 }
 
                 tryStartMuxer()
 
                 // 4. Read interleaved RTP frames
                 while (isActive && isRecordingFlag) {
-                    val b = input.read()
+                    val b = try {
+                        input.read()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        if (isActive && isRecordingFlag) continue else break
+                    }
                     if (b == -1) break
                     if (b != 0x24) { // '$'
                         continue
@@ -180,80 +219,186 @@ class RtspRecorder {
                     }
                     if (offset >= end) continue
 
-                    val nalHeader = packet[offset].toInt() and 0xFF
-                    val nalType = nalHeader and 0x1F
+                    val completedNals = mutableListOf<Pair<ByteArray, Boolean>>()
 
-                    val completedNals = mutableListOf<ByteArray>()
-                    when (nalType) {
-                        in 1..23 -> {
-                            collectingFu = false
-                            completedNals.add(packet.copyOfRange(offset, end))
-                        }
-                        24 -> { // STAP-A
-                            collectingFu = false
-                            var pos = offset + 1
-                            while (pos + 2 <= end) {
-                                val nalSize = ((packet[pos].toInt() and 0xFF) shl 8) or
-                                    (packet[pos + 1].toInt() and 0xFF)
-                                pos += 2
-                                if (pos + nalSize <= end && nalSize > 0) {
-                                    completedNals.add(packet.copyOfRange(pos, pos + nalSize))
-                                    pos += nalSize
-                                } else {
-                                    break
+                    if (!isHevc) {
+                        val nalHeader = packet[offset].toInt() and 0xFF
+                        val nalType = nalHeader and 0x1F
+                        when (nalType) {
+                            in 1..23 -> {
+                                collectingFu = false
+                                completedNals.add(packet.copyOfRange(offset, end) to (nalType == 5))
+                            }
+                            24 -> { // STAP-A
+                                collectingFu = false
+                                var pos = offset + 1
+                                while (pos + 2 <= end) {
+                                    val nalSize = ((packet[pos].toInt() and 0xFF) shl 8) or
+                                        (packet[pos + 1].toInt() and 0xFF)
+                                    pos += 2
+                                    if (pos + nalSize <= end && nalSize > 0) {
+                                        val singleNal = packet.copyOfRange(pos, pos + nalSize)
+                                        val singleType = singleNal[0].toInt() and 0x1F
+                                        completedNals.add(singleNal to (singleType == 5))
+                                        pos += nalSize
+                                    } else {
+                                        break
+                                    }
                                 }
                             }
-                        }
-                        28 -> { // FU-A
-                            if (offset + 2 <= end) {
-                                val fuHeader = packet[offset + 1].toInt() and 0xFF
-                                val isStart = (fuHeader and 0x80) != 0
-                                val isEnd = (fuHeader and 0x40) != 0
-                                val reconstructedHeader = (nalHeader and 0xE0) or (fuHeader and 0x1F)
-                                if (isStart) {
-                                    fuBuffer.reset()
-                                    fuBuffer.write(reconstructedHeader)
-                                    fuBuffer.write(packet, offset + 2, end - (offset + 2))
-                                    collectingFu = true
-                                } else if (collectingFu) {
-                                    fuBuffer.write(packet, offset + 2, end - (offset + 2))
-                                    if (isEnd) {
-                                        completedNals.add(fuBuffer.toByteArray())
+                            28 -> { // FU-A
+                                if (offset + 2 <= end) {
+                                    val fuHeader = packet[offset + 1].toInt() and 0xFF
+                                    val isStart = (fuHeader and 0x80) != 0
+                                    val isEnd = (fuHeader and 0x40) != 0
+                                    val reconstructedType = fuHeader and 0x1F
+                                    val reconstructedHeader = (nalHeader and 0xE0) or reconstructedType
+                                    if (isStart) {
                                         fuBuffer.reset()
-                                        collectingFu = false
+                                        fuBuffer.write(reconstructedHeader)
+                                        fuBuffer.write(packet, offset + 2, end - (offset + 2))
+                                        collectingFu = true
+                                        fuIsKeyFrame = (reconstructedType == 5)
+                                    } else if (collectingFu) {
+                                        fuBuffer.write(packet, offset + 2, end - (offset + 2))
+                                        if (isEnd) {
+                                            completedNals.add(fuBuffer.toByteArray() to fuIsKeyFrame)
+                                            fuBuffer.reset()
+                                            collectingFu = false
+                                            fuIsKeyFrame = false
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    for (nal in completedNals) {
-                        val type = nal[0].toInt() and 0x1F
-                        if (type == 7) {
-                            sps = nal
-                            tryStartMuxer()
-                            continue
+                        for ((nal, isKey) in completedNals) {
+                            val type = nal[0].toInt() and 0x1F
+                            if (type == 7) {
+                                sps = nal
+                                tryStartMuxer()
+                                continue
+                            }
+                            if (type == 8) {
+                                pps = nal
+                                tryStartMuxer()
+                                continue
+                            }
+                            if (!muxerStarted) continue
+
+                            if (startTimestampRtp < 0) startTimestampRtp = rtpTimestamp
+                            val deltaTicks = (rtpTimestamp - startTimestampRtp) and 0xFFFFFFFFL
+                            var ptsUs = (deltaTicks * 1_000_000L) / 90_000L
+                            if (sampleCount > 0 && ptsUs <= lastPtsUs) {
+                                ptsUs = lastPtsUs + 33_333L
+                            }
+                            if (firstPtsUs < 0L) firstPtsUs = ptsUs
+                            lastPtsUs = ptsUs
+
+                            val annexB = byteArrayOf(0, 0, 0, 1) + nal
+                            val byteBuf = ByteBuffer.wrap(annexB)
+                            bufferInfo.set(
+                                0,
+                                annexB.size,
+                                ptsUs,
+                                if (isKey || type == 5) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            )
+                            muxer?.writeSampleData(videoTrackIndex, byteBuf, bufferInfo)
+                            sampleCount++
                         }
-                        if (type == 8) {
-                            pps = nal
-                            tryStartMuxer()
-                            continue
+                    } else {
+                        if (offset + 2 > end) continue
+                        val nalHeader0 = packet[offset].toInt() and 0xFF
+                        val nalType = (nalHeader0 ushr 1) and 0x3F
+                        when (nalType) {
+                            49 -> { // HEVC FU
+                                if (offset + 3 <= end) {
+                                    val fuHeader = packet[offset + 2].toInt() and 0xFF
+                                    val isStart = (fuHeader and 0x80) != 0
+                                    val isEnd = (fuHeader and 0x40) != 0
+                                    val innerType = fuHeader and 0x3F
+                                    val newHdr0 = (nalHeader0 and 0x81) or ((innerType and 0x3F) shl 1)
+                                    val newHdr1 = packet[offset + 1].toInt() and 0xFF
+                                    if (isStart) {
+                                        fuBuffer.reset()
+                                        fuBuffer.write(newHdr0)
+                                        fuBuffer.write(newHdr1)
+                                        fuBuffer.write(packet, offset + 3, end - (offset + 3))
+                                        collectingFu = true
+                                        fuIsKeyFrame = innerType in 16..21
+                                    } else if (collectingFu) {
+                                        fuBuffer.write(packet, offset + 3, end - (offset + 3))
+                                        if (isEnd) {
+                                            completedNals.add(fuBuffer.toByteArray() to fuIsKeyFrame)
+                                            fuBuffer.reset()
+                                            collectingFu = false
+                                            fuIsKeyFrame = false
+                                        }
+                                    }
+                                }
+                            }
+                            48 -> { // HEVC AP
+                                collectingFu = false
+                                var pos = offset + 2
+                                while (pos + 2 <= end) {
+                                    val nalSize = ((packet[pos].toInt() and 0xFF) shl 8) or
+                                        (packet[pos + 1].toInt() and 0xFF)
+                                    pos += 2
+                                    if (pos + nalSize <= end && nalSize > 0) {
+                                        val singleNal = packet.copyOfRange(pos, pos + nalSize)
+                                        val singleType = ((singleNal[0].toInt() and 0xFF) ushr 1) and 0x3F
+                                        completedNals.add(singleNal to (singleType in 16..21))
+                                        pos += nalSize
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+                            else -> {
+                                collectingFu = false
+                                completedNals.add(packet.copyOfRange(offset, end) to (nalType in 16..21))
+                            }
                         }
-                        if (!muxerStarted) continue
 
-                        if (startTimestampRtp < 0) startTimestampRtp = rtpTimestamp
-                        val deltaTicks = (rtpTimestamp - startTimestampRtp) and 0xFFFFFFFFL
-                        val ptsUs = (deltaTicks * 1_000_000L) / 90_000L
+                        for ((nal, isKey) in completedNals) {
+                            val type = ((nal[0].toInt() and 0xFF) ushr 1) and 0x3F
+                            if (type == 32) {
+                                vps = nal
+                                tryStartMuxer()
+                                continue
+                            }
+                            if (type == 33) {
+                                sps = nal
+                                tryStartMuxer()
+                                continue
+                            }
+                            if (type == 34) {
+                                pps = nal
+                                tryStartMuxer()
+                                continue
+                            }
+                            if (!muxerStarted) continue
 
-                        val annexB = byteArrayOf(0, 0, 0, 1) + nal
-                        val byteBuf = ByteBuffer.wrap(annexB)
-                        bufferInfo.set(
-                            0,
-                            annexB.size,
-                            ptsUs,
-                            if (type == 5) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        )
-                        muxer?.writeSampleData(videoTrackIndex, byteBuf, bufferInfo)
+                            if (startTimestampRtp < 0) startTimestampRtp = rtpTimestamp
+                            val deltaTicks = (rtpTimestamp - startTimestampRtp) and 0xFFFFFFFFL
+                            var ptsUs = (deltaTicks * 1_000_000L) / 90_000L
+                            if (sampleCount > 0 && ptsUs <= lastPtsUs) {
+                                ptsUs = lastPtsUs + 33_333L
+                            }
+                            if (firstPtsUs < 0L) firstPtsUs = ptsUs
+                            lastPtsUs = ptsUs
+
+                            val annexB = byteArrayOf(0, 0, 0, 1) + nal
+                            val byteBuf = ByteBuffer.wrap(annexB)
+                            bufferInfo.set(
+                                0,
+                                annexB.size,
+                                ptsUs,
+                                if (isKey || type in 16..21) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            )
+                            muxer?.writeSampleData(videoTrackIndex, byteBuf, bufferInfo)
+                            sampleCount++
+                        }
                     }
                 }
 
@@ -267,8 +412,21 @@ class RtspRecorder {
                     }
                 }
 
-                if (muxerStarted && outputFile.exists() && outputFile.length() > 0L) {
-                    savedFile = outputFile
+                if (muxerStarted && sampleCount > 0) {
+                    try {
+                        muxer?.stop()
+                    } catch (_: Exception) {
+                    }
+                    muxer?.release()
+                    muxer = null
+                    muxerStarted = false
+
+                    val durationMs = ((lastPtsUs - firstPtsUs).coerceAtLeast(0L)) / 1000L
+                    if (outputFile.exists() && outputFile.length() > 0L && durationMs > 0L) {
+                        savedFile = outputFile
+                    } else if (outputFile.exists() && outputFile.length() > 0L) {
+                        savedFile = outputFile
+                    }
                 }
             } catch (e: Exception) {
                 if (isRecordingFlag) {
@@ -277,11 +435,21 @@ class RtspRecorder {
             } finally {
                 isRecordingFlag = false
                 try {
-                    if (muxerStarted) {
+                    if (muxerStarted && sampleCount == 0) {
+                        muxer?.release()
+                        if (outputFile.exists()) outputFile.delete()
+                    } else if (muxerStarted) {
                         muxer?.stop()
+                        muxer?.release()
                     }
-                    muxer?.release()
                 } catch (_: Exception) {
+                    try {
+                        muxer?.release()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (sampleCount == 0 && outputFile.exists() && outputFile.length() == 0L) {
+                    outputFile.delete()
                 }
                 try {
                     socket?.close()
@@ -309,11 +477,15 @@ class RtspRecorder {
         val body: String
     )
 
-    private data class H264SdpInfo(
+    private data class VideoSdpInfo(
         val controlUrl: String,
         val payloadType: Int,
+        val isHevc: Boolean,
+        val vps: ByteArray?,
         val sps: ByteArray?,
-        val pps: ByteArray?
+        val pps: ByteArray?,
+        val width: Int?,
+        val height: Int?
     )
 
     private fun sendRtspCommand(
@@ -377,30 +549,66 @@ class RtspRecorder {
         }
     }
 
-    private fun parseH264Sdp(sdp: String, baseUrl: String): H264SdpInfo {
+    private fun parseVideoSdp(sdp: String, baseUrl: String): VideoSdpInfo {
         var inVideoSection = false
         var payloadType = -1
+        var isHevc = false
         var control: String? = null
+        var vps: ByteArray? = null
         var sps: ByteArray? = null
         var pps: ByteArray? = null
+        var width: Int? = null
+        var height: Int? = null
 
         for (rawLine in sdp.lines()) {
             val line = rawLine.trim()
             if (line.startsWith("m=")) {
                 inVideoSection = line.startsWith("m=video")
+                if (inVideoSection) {
+                    val tokens = line.removePrefix("m=video ").split(" ")
+                    if (tokens.size >= 4) {
+                        payloadType = tokens.drop(3).firstOrNull()?.toIntOrNull() ?: -1
+                    }
+                }
             } else if (inVideoSection) {
-                if (line.startsWith("a=rtpmap:") && line.contains("H264", ignoreCase = true)) {
-                    payloadType = line.removePrefix("a=rtpmap:").substringBefore(" ").toIntOrNull() ?: -1
+                if (line.startsWith("a=rtpmap:")) {
+                    val after = line.removePrefix("a=rtpmap:")
+                    val pt = after.substringBefore(" ").toIntOrNull()
+                    val codec = after.substringAfter(" ", "")
+                    if (codec.contains("H265", ignoreCase = true) || codec.contains("HEVC", ignoreCase = true)) {
+                        isHevc = true
+                        if (pt != null) payloadType = pt
+                    } else if (codec.contains("H264", ignoreCase = true)) {
+                        isHevc = false
+                        if (pt != null) payloadType = pt
+                    }
                 } else if (line.startsWith("a=control:")) {
                     control = line.removePrefix("a=control:").trim()
-                } else if (line.startsWith("a=fmtp:") && line.contains("sprop-parameter-sets=")) {
-                    val paramStr = line.substringAfter("sprop-parameter-sets=").substringBefore(";")
-                    val parts = paramStr.split(",")
-                    if (parts.isNotEmpty() && parts[0].isNotBlank()) {
-                        sps = runCatching { Base64.decode(parts[0].trim(), Base64.DEFAULT) }.getOrNull()
+                } else if (line.startsWith("a=fmtp:")) {
+                    if (line.contains("sprop-parameter-sets=")) {
+                        val paramStr = line.substringAfter("sprop-parameter-sets=").substringBefore(";").substringBefore(" ")
+                        val parts = paramStr.split(",")
+                        if (parts.isNotEmpty() && parts[0].isNotBlank()) {
+                            sps = runCatching { Base64.decode(parts[0].trim(), Base64.DEFAULT) }.getOrNull()
+                        }
+                        if (parts.size > 1 && parts[1].isNotBlank()) {
+                            pps = runCatching { Base64.decode(parts[1].trim(), Base64.DEFAULT) }.getOrNull()
+                        }
                     }
-                    if (parts.size > 1 && parts[1].isNotBlank()) {
-                        pps = runCatching { Base64.decode(parts[1].trim(), Base64.DEFAULT) }.getOrNull()
+                    extractSpropBase64(line, "sprop-vps")?.let { vps = it }
+                    extractSpropBase64(line, "sprop-sps")?.let { sps = it }
+                    extractSpropBase64(line, "sprop-pps")?.let { pps = it }
+                } else if (line.startsWith("a=cliprect:")) {
+                    val parts = line.removePrefix("a=cliprect:").split(",")
+                    if (parts.size == 4) {
+                        val top = parts[0].trim().toIntOrNull()
+                        val left = parts[1].trim().toIntOrNull()
+                        val bottom = parts[2].trim().toIntOrNull()
+                        val right = parts[3].trim().toIntOrNull()
+                        if (top != null && left != null && bottom != null && right != null && right > left && bottom > top) {
+                            width = right - left
+                            height = bottom - top
+                        }
                     }
                 }
             }
@@ -411,7 +619,214 @@ class RtspRecorder {
             control.startsWith("rtsp://", ignoreCase = true) -> control
             else -> baseUrl.trimEnd('/') + "/" + control.trimStart('/')
         }
-        return H264SdpInfo(resolvedControl, payloadType, sps, pps)
+        return VideoSdpInfo(resolvedControl, payloadType, isHevc, vps, sps, pps, width, height)
+    }
+
+    private fun extractSpropBase64(fmtpLine: String, key: String): ByteArray? {
+        val idx = fmtpLine.indexOf("$key=")
+        if (idx < 0) return null
+        val rawVal = fmtpLine.substring(idx + key.length + 1)
+            .substringBefore(";")
+            .substringBefore(" ")
+            .trim()
+        if (rawVal.isBlank()) return null
+        return runCatching { Base64.decode(rawVal, Base64.DEFAULT) }.getOrNull()
+    }
+
+    private fun parseAvcDimensions(sps: ByteArray): Pair<Int, Int>? {
+        return try {
+            val rbsp = toRbsp(sps, startIndex = 1)
+            val reader = BitReader(rbsp)
+            val profileIdc = reader.readBits(8)
+            reader.readBits(8) // constraint flags
+            reader.readBits(8) // level_idc
+            reader.readUe() // seq_parameter_set_id
+
+            if (profileIdc in listOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)) {
+                val chromaFormatIdc = reader.readUe()
+                if (chromaFormatIdc == 3) {
+                    reader.readBit() // separate_colour_plane_flag
+                }
+                reader.readUe() // bit_depth_luma_minus8
+                reader.readUe() // bit_depth_chroma_minus8
+                reader.readBit() // qpprime_y_zero_transform_bypass_flag
+                val seqScalingMatrixPresent = reader.readBit()
+                if (seqScalingMatrixPresent == 1) {
+                    val count = if (chromaFormatIdc != 3) 8 else 12
+                    for (i in 0 until count) {
+                        if (reader.readBit() == 1) {
+                            skipScalingList(reader, if (i < 6) 16 else 64)
+                        }
+                    }
+                }
+            }
+
+            reader.readUe() // log2_max_frame_num_minus4
+            val picOrderCntType = reader.readUe()
+            if (picOrderCntType == 0) {
+                reader.readUe() // log2_max_pic_order_cnt_lsb_minus4
+            } else if (picOrderCntType == 1) {
+                reader.readBit() // delta_pic_order_always_zero_flag
+                reader.readSe() // offset_for_non_ref_pic
+                reader.readSe() // offset_for_top_to_bottom_field
+                val numRefFramesInPicOrderCntCycle = reader.readUe()
+                for (i in 0 until numRefFramesInPicOrderCntCycle) {
+                    reader.readSe()
+                }
+            }
+
+            reader.readUe() // max_num_ref_frames
+            reader.readBit() // gaps_in_frame_num_value_allowed_flag
+            val picWidthInMbsMinus1 = reader.readUe()
+            val picHeightInMapUnitsMinus1 = reader.readUe()
+            val frameMbsOnlyFlag = reader.readBit()
+            val frameHeightInMbs = (picHeightInMapUnitsMinus1 + 1) * (if (frameMbsOnlyFlag == 1) 1 else 2)
+            if (frameMbsOnlyFlag == 0) {
+                reader.readBit() // mb_adaptive_frame_field_flag
+            }
+            reader.readBit() // direct_8x8_inference_flag
+            val frameCroppingFlag = reader.readBit()
+            var cropLeft = 0
+            var cropRight = 0
+            var cropTop = 0
+            var cropBottom = 0
+            if (frameCroppingFlag == 1) {
+                cropLeft = reader.readUe()
+                cropRight = reader.readUe()
+                cropTop = reader.readUe()
+                cropBottom = reader.readUe()
+            }
+
+            val width = (picWidthInMbsMinus1 + 1) * 16 - (cropLeft + cropRight) * 2
+            val height = frameHeightInMbs * 16 - (cropTop + cropBottom) * 2 * (if (frameMbsOnlyFlag == 1) 1 else 2)
+            if (width in 16..7680 && height in 16..4320) width to height else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseHevcDimensions(sps: ByteArray): Pair<Int, Int>? {
+        return try {
+            val rbsp = toRbsp(sps, startIndex = 2)
+            val reader = BitReader(rbsp)
+            reader.readBits(4) // sps_video_parameter_set_id
+            val maxSubLayersMinus1 = reader.readBits(3)
+            reader.readBit() // sps_temporal_id_nesting_flag
+
+            // profile_tier_level
+            reader.readBits(2) // general_profile_space
+            reader.readBit() // general_tier_flag
+            reader.readBits(5) // general_profile_idc
+            reader.readBits(32) // general_profile_compatibility_flags
+            reader.readBit() // general_progressive_source_flag
+            reader.readBit() // general_interlaced_source_flag
+            reader.readBit() // general_non_packed_constraint_flag
+            reader.readBit() // general_frame_only_constraint_flag
+            reader.readBits(44) // general_reserved_zero_44bits
+            reader.readBits(8) // general_level_idc
+
+            val subLayerProfilePresentFlag = IntArray(maxSubLayersMinus1)
+            val subLayerLevelPresentFlag = IntArray(maxSubLayersMinus1)
+            for (i in 0 until maxSubLayersMinus1) {
+                subLayerProfilePresentFlag[i] = reader.readBit()
+                subLayerLevelPresentFlag[i] = reader.readBit()
+            }
+            if (maxSubLayersMinus1 > 0) {
+                for (i in maxSubLayersMinus1 until 8) {
+                    reader.readBits(2)
+                }
+            }
+            for (i in 0 until maxSubLayersMinus1) {
+                if (subLayerProfilePresentFlag[i] == 1) reader.readBits(88)
+                if (subLayerLevelPresentFlag[i] == 1) reader.readBits(8)
+            }
+
+            reader.readUe() // sps_seq_parameter_set_id
+            val chromaFormatIdc = reader.readUe()
+            if (chromaFormatIdc == 3) {
+                reader.readBit() // separate_colour_plane_flag
+            }
+            val picWidthInLumaSamples = reader.readUe()
+            val picHeightInLumaSamples = reader.readUe()
+            val conformanceWindowFlag = reader.readBit()
+            var width = picWidthInLumaSamples
+            var height = picHeightInLumaSamples
+            if (conformanceWindowFlag == 1) {
+                val left = reader.readUe()
+                val right = reader.readUe()
+                val top = reader.readUe()
+                val bottom = reader.readUe()
+                val subWidthC = if (chromaFormatIdc in 1..2) 2 else 1
+                val subHeightC = if (chromaFormatIdc == 1) 2 else 1
+                width -= (left + right) * subWidthC
+                height -= (top + bottom) * subHeightC
+            }
+            if (width in 16..7680 && height in 16..4320) width to height else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun skipScalingList(reader: BitReader, size: Int) {
+        var lastScale = 8
+        var nextScale = 8
+        for (j in 0 until size) {
+            if (nextScale != 0) {
+                val deltaScale = reader.readSe()
+                nextScale = (lastScale + deltaScale + 256) % 256
+            }
+            lastScale = if (nextScale == 0) lastScale else nextScale
+        }
+    }
+
+    private fun toRbsp(nal: ByteArray, startIndex: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        var zeros = 0
+        for (i in startIndex until nal.size) {
+            val b = nal[i].toInt() and 0xFF
+            if (zeros == 2 && b == 0x03) {
+                zeros = 0
+                continue
+            }
+            out.write(b)
+            zeros = if (b == 0x00) zeros + 1 else 0
+        }
+        return out.toByteArray()
+    }
+
+    private class BitReader(private val data: ByteArray) {
+        private var bitPos = 0
+
+        fun readBit(): Int {
+            if (bitPos >= data.size * 8) throw IllegalStateException("End of RBSP")
+            val byteIdx = bitPos ushr 3
+            val shift = 7 - (bitPos and 7)
+            bitPos++
+            return (data[byteIdx].toInt() ushr shift) and 1
+        }
+
+        fun readBits(count: Int): Int {
+            var value = 0
+            repeat(count) {
+                value = (value shl 1) or readBit()
+            }
+            return value
+        }
+
+        fun readUe(): Int {
+            var leadingZeros = 0
+            while (readBit() == 0) {
+                leadingZeros++
+            }
+            if (leadingZeros == 0) return 0
+            return (1 shl leadingZeros) - 1 + readBits(leadingZeros)
+        }
+
+        fun readSe(): Int {
+            val ue = readUe()
+            val sign = if ((ue and 1) == 0) -1 else 1
+            return sign * ((ue + 1) ushr 1)
+        }
     }
 
     private fun buildAuthHeader(
@@ -425,10 +840,27 @@ class RtspRecorder {
         if (wwwAuth.startsWith("Digest", ignoreCase = true)) {
             val realm = Regex("""realm="([^"]*)"""").find(wwwAuth)?.groupValues?.getOrNull(1).orEmpty()
             val nonce = Regex("""nonce="([^"]*)"""").find(wwwAuth)?.groupValues?.getOrNull(1).orEmpty()
+            val qop = Regex("""qop="([^"]*)"""").find(wwwAuth)?.groupValues?.getOrNull(1)
+            val opaque = Regex("""opaque="([^"]*)"""").find(wwwAuth)?.groupValues?.getOrNull(1)
             val ha1 = md5Hex("$username:$realm:$password")
             val ha2 = md5Hex("$method:$uri")
-            val response = md5Hex("$ha1:$nonce:$ha2")
-            return "Digest username=\"$username\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$uri\", response=\"$response\""
+            val response = if (qop != null && qop.contains("auth", ignoreCase = true)) {
+                val nc = "00000001"
+                val cnonce = "01234567"
+                md5Hex("$ha1:$nonce:$nc:$cnonce:auth:$ha2")
+            } else {
+                md5Hex("$ha1:$nonce:$ha2")
+            }
+            val sb = StringBuilder()
+            sb.append("Digest username=\"$username\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$uri\"")
+            if (qop != null && qop.contains("auth", ignoreCase = true)) {
+                sb.append(", qop=auth, nc=00000001, cnonce=\"01234567\"")
+            }
+            if (opaque != null) {
+                sb.append(", opaque=\"$opaque\"")
+            }
+            sb.append(", response=\"$response\"")
+            return sb.toString()
         }
         val basic = Base64.encodeToString("$username:$password".toByteArray(), Base64.NO_WRAP)
         return "Basic $basic"
