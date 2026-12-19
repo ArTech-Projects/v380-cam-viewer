@@ -46,6 +46,8 @@ class MainActivity : ComponentActivity() {
                 if (activeCamera != null) {
                     LivePlayerScreen(
                         camera = activeCamera,
+                        cameras = cameras,
+                        onSelectCamera = { picked -> selectedCameraId = picked.id },
                         recordingsDir = repository.getRecordingsDir(),
                         onBack = {
                             selectedCameraId = null
