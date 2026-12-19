@@ -176,7 +176,7 @@ class RtspRecorder {
 
                 tryStartMuxer()
 
-                // 4. Read interleaved RTP frames
+                // 4. Read interleaved RTP frames (handling RTSP responses/announcements mid-stream)
                 while (isActive && isRecordingFlag) {
                     val b = try {
                         input.read()
@@ -185,6 +185,12 @@ class RtspRecorder {
                     }
                     if (b == -1) break
                     if (b != 0x24) { // '$'
+                        if (b == 'R'.code || b == 'O'.code || b == 'A'.code) {
+                            val firstLine = readRemainderOfLine(input, b.toChar().toString())
+                            if (firstLine.startsWith("RTSP/", ignoreCase = true)) {
+                                skipRtspMessageRemainder(input)
+                            }
+                        }
                         continue
                     }
                     val channel = input.read()
@@ -448,7 +454,7 @@ class RtspRecorder {
                     } catch (_: Exception) {
                     }
                 }
-                if (sampleCount == 0 && outputFile.exists() && outputFile.length() == 0L) {
+                if (sampleCount == 0 && outputFile.exists()) {
                     outputFile.delete()
                 }
                 try {
@@ -469,6 +475,43 @@ class RtspRecorder {
         }
         recordJob?.cancel()
         recordJob = null
+    }
+
+    private fun readRemainderOfLine(input: DataInputStream, prefix: String): String {
+        val baos = ByteArrayOutputStream()
+        baos.write(prefix.toByteArray(Charsets.UTF_8))
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+        }
+        return baos.toString("UTF-8")
+    }
+
+    private fun skipRtspMessageRemainder(input: DataInputStream) {
+        var contentLength = 0
+        while (true) {
+            val line = readLineCrLf(input) ?: break
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val key = line.substring(0, colon).trim().lowercase()
+                val value = line.substring(colon + 1).trim()
+                if (key == "content-length") {
+                    contentLength = value.toIntOrNull() ?: 0
+                }
+            }
+        }
+        if (contentLength > 0) {
+            var remaining = contentLength
+            val buf = ByteArray(minOf(remaining, 4096))
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(remaining, buf.size))
+                if (read <= 0) break
+                remaining -= read
+            }
+        }
     }
 
     private data class RtspResponse(
