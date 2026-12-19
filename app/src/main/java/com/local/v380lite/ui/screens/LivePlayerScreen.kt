@@ -16,7 +16,9 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -25,12 +27,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
@@ -55,6 +61,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -100,6 +107,8 @@ import java.util.Locale
 @Composable
 fun LivePlayerScreen(
     camera: CameraConfig,
+    cameras: List<CameraConfig> = listOf(camera),
+    onSelectCamera: (CameraConfig) -> Unit = {},
     recordingsDir: File,
     onBack: () -> Unit,
     onTransportChange: (TransportProtocol) -> Unit,
@@ -112,15 +121,35 @@ fun LivePlayerScreen(
     val onvifClient = remember { OnvifClient() }
     val recorder = remember { RtspRecorder() }
 
-    val useWanEndpoint = remember(context, camera.wanHost) {
-        camera.wanHost.isNotBlank() && !isConnectedToLocalWiFi(context)
+    BackHandler(enabled = true) {
+        if (recorder.isRecording) {
+            recorder.stopRecording()
+        }
+        onBack()
     }
 
-    var activeLens by remember { mutableIntStateOf(1) }
-    var cropMode by remember { mutableStateOf(DualLensCropMode.FULL) }
-    var highQuality by remember { mutableStateOf(false) }
+    val allCameras = remember(cameras, camera) {
+        if (cameras.any { it.id == camera.id }) cameras else listOf(camera) + cameras
+    }
+
+    var gridViewEnabled by remember { mutableStateOf(false) }
+    var focusedGridCamera by remember(camera.id) { mutableStateOf(camera) }
+
+    LaunchedEffect(camera.id) {
+        focusedGridCamera = camera
+    }
+
+    val targetCamera = if (gridViewEnabled) focusedGridCamera else camera
+
+    val useWanEndpoint = remember(context, targetCamera.wanHost) {
+        targetCamera.wanHost.isNotBlank() && !isConnectedToLocalWiFi(context)
+    }
+
+    var activeLens by remember(targetCamera.id) { mutableIntStateOf(1) }
+    var cropMode by remember(targetCamera.id) { mutableStateOf(DualLensCropMode.FULL) }
+    var highQuality by remember(targetCamera.id) { mutableStateOf(false) }
     var expandedView by remember { mutableStateOf(false) }
-    var transport by remember(camera.id) { mutableStateOf(camera.preferredTransport) }
+    var transport by remember(targetCamera.id) { mutableStateOf(targetCamera.preferredTransport) }
     var reconnectNonce by remember { mutableIntStateOf(0) }
     var isBuffering by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
@@ -133,12 +162,12 @@ fun LivePlayerScreen(
     var isRecording by remember { mutableStateOf(false) }
     var vlcLayoutRef by remember { mutableStateOf<VLCVideoLayout?>(null) }
 
-    val activeHost = remember(camera, useWanEndpoint) {
-        camera.effectiveHost(preferWan = useWanEndpoint)
+    val activeHost = remember(targetCamera, useWanEndpoint) {
+        targetCamera.effectiveHost(preferWan = useWanEndpoint)
     }
 
-    val rtspUrl = remember(camera, activeLens, highQuality, useWanEndpoint) {
-        camera.buildRtspUrl(
+    val rtspUrl = remember(targetCamera, activeLens, highQuality, useWanEndpoint) {
+        targetCamera.buildRtspUrl(
             lensIndex = activeLens,
             highQuality = highQuality,
             preferWan = useWanEndpoint
@@ -197,7 +226,7 @@ fun LivePlayerScreen(
         }
     }
 
-    LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef) {
+    LaunchedEffect(rtspUrl, transport, reconnectNonce, vlcLayoutRef, gridViewEnabled) {
         val layout = vlcLayoutRef ?: return@LaunchedEffect
         isBuffering = true
         errorText = null
@@ -231,20 +260,38 @@ fun LivePlayerScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text(camera.name, style = MaterialTheme.typography.titleMedium)
+                        Text(targetCamera.name, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "$activeHost • ${transport.displayName}",
+                            text = if (gridViewEnabled) {
+                                "Grid (${allCameras.size.coerceAtMost(4)} cams) • ${transport.displayName}"
+                            } else {
+                                "$activeHost • ${transport.displayName}"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        if (recorder.isRecording) recorder.stopRecording()
+                        onBack()
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
+                    IconButton(onClick = { gridViewEnabled = !gridViewEnabled }) {
+                        Icon(
+                            imageVector = Icons.Default.GridView,
+                            contentDescription = if (gridViewEnabled) "Single View" else "Grid View",
+                            tint = if (gridViewEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
                     IconButton(onClick = { expandedView = !expandedView }) {
                         Icon(
                             imageVector = if (expandedView) {
@@ -269,97 +316,151 @@ fun LivePlayerScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(if (expandedView) 8.dp else 12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (expandedView) {
-                            Modifier.height(340.dp)
-                        } else {
-                            Modifier.aspectRatio(4f / 3f)
+            if (allCameras.size > 1) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(allCameras, key = { it.id }) { cam ->
+                        val isSelected = cam.id == targetCamera.id
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                if (recorder.isRecording) {
+                                    recorder.stopRecording()
+                                    isRecording = false
+                                }
+                                focusedGridCamera = cam
+                                if (!gridViewEnabled) {
+                                    onSelectCamera(cam)
+                                } else {
+                                    reconnectNonce++
+                                }
+                            },
+                            label = { Text(cam.name) }
+                        )
+                    }
+                }
+            }
+
+            if (gridViewEnabled) {
+                val gridCameras = allCameras.take(4)
+                CameraGridSection(
+                    gridCameras = gridCameras,
+                    activeCameraId = targetCamera.id,
+                    activePlayer = vlcPlayer,
+                    activeLibVlc = libVlc,
+                    activeLayoutRef = vlcLayoutRef,
+                    onActiveLayoutCreated = { vlcLayoutRef = it },
+                    isBuffering = isBuffering,
+                    errorText = errorText,
+                    onSelectGridCamera = { picked ->
+                        if (picked.id != targetCamera.id) {
+                            if (recorder.isRecording) {
+                                recorder.stopRecording()
+                                isRecording = false
+                            }
+                            focusedGridCamera = picked
+                            onSelectCamera(picked)
+                            reconnectNonce++
                         }
+                    }
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (expandedView) {
+                                Modifier.height(340.dp)
+                            } else {
+                                Modifier.aspectRatio(4f / 3f)
+                            }
+                        )
+                        .background(Color.Black)
+                        .clipToBounds()
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    zoomScale = 1f
+                                    panOffsetX = 0f
+                                    panOffsetY = 0f
+                                }
+                            )
+                        }
+                        .pointerInput(cropMode) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                                zoomScale = nextScale
+                                if (nextScale <= 1.01f) {
+                                    panOffsetX = 0f
+                                    panOffsetY = 0f
+                                } else {
+                                    val maxX = (size.width * (nextScale - 1f)) / 2f
+                                    val maxY = (size.height * (nextScale - 1f)) / 2f
+                                    panOffsetX = (panOffsetX + pan.x).coerceIn(-maxX, maxX)
+                                    panOffsetY = (panOffsetY + pan.y).coerceIn(-maxY, maxY)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            VLCVideoLayout(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                vlcLayoutRef = this
+                            }
+                        },
+                        update = { view ->
+                            vlcLayoutRef = view
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = zoomScale
+                                scaleY = zoomScale * cropScaleY
+                                translationX = panOffsetX
+                                translationY = panOffsetY
+                            }
                     )
-                    .background(Color.Black)
-                    .clipToBounds()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = {
+
+                    if (isBuffering) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    }
+
+                    if (zoomScale > 1.05f) {
+                        OutlinedButton(
+                            onClick = {
                                 zoomScale = 1f
                                 panOffsetX = 0f
                                 panOffsetY = 0f
-                            }
-                        )
-                    }
-                    .pointerInput(cropMode) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val nextScale = (zoomScale * zoom).coerceIn(1f, 5f)
-                            zoomScale = nextScale
-                            if (nextScale <= 1.01f) {
-                                panOffsetX = 0f
-                                panOffsetY = 0f
-                            } else {
-                                val maxX = (size.width * (nextScale - 1f)) / 2f
-                                val maxY = (size.height * (nextScale - 1f)) / 2f
-                                panOffsetX = (panOffsetX + pan.x).coerceIn(-maxX, maxX)
-                                panOffsetY = (panOffsetY + pan.y).coerceIn(-maxY, maxY)
-                            }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                        ) {
+                            Text("${"%.1f".format(zoomScale)}x • Reset")
                         }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                AndroidView(
-                    factory = { ctx ->
-                        VLCVideoLayout(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
+                    }
+
+                    errorText?.let { err ->
+                        Box(
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = err,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall
                             )
-                            vlcLayoutRef = this
                         }
-                    },
-                    update = { view ->
-                        vlcLayoutRef = view
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = zoomScale
-                            scaleY = zoomScale * cropScaleY
-                            translationX = panOffsetX
-                            translationY = panOffsetY
-                        }
-                )
-
-                if (isBuffering) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                }
-
-                if (zoomScale > 1.05f) {
-                    OutlinedButton(
-                        onClick = {
-                            zoomScale = 1f
-                            panOffsetX = 0f
-                            panOffsetY = 0f
-                        },
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                    ) {
-                        Text("${"%.1f".format(zoomScale)}x • Reset")
-                    }
-                }
-
-                errorText?.let { err ->
-                    Box(
-                        modifier = Modifier
-                            .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = err,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
                     }
                 }
             }
@@ -378,7 +479,7 @@ fun LivePlayerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (camera.cameraType == CameraType.DUAL_LENS) {
+                if (targetCamera.cameraType == CameraType.DUAL_LENS) {
                     SingleChoiceSegmentedButtonRow {
                         SegmentedButton(
                             selected = activeLens == 1,
@@ -425,7 +526,7 @@ fun LivePlayerScreen(
                 }
             }
 
-            if (camera.cameraType == CameraType.DUAL_LENS) {
+            if (targetCamera.cameraType == CameraType.DUAL_LENS) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -456,7 +557,7 @@ fun LivePlayerScreen(
             ) {
                 OutlinedButton(
                     onClick = {
-                        captureSnapshot(context, vlcLayoutRef, camera.name)
+                        captureSnapshot(context, vlcLayoutRef, targetCamera.name)
                     },
                     modifier = Modifier.weight(1f)
                 ) {
@@ -472,7 +573,7 @@ fun LivePlayerScreen(
                             isRecording = false
                         } else {
                             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                            val safeName = camera.name.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                            val safeName = targetCamera.name.replace(Regex("[^a-zA-Z0-9_-]"), "_")
                             val outFile = File(recordingsDir, "${safeName}_$stamp.mp4")
                             isRecording = true
                             recorder.startRecording(
@@ -491,7 +592,7 @@ fun LivePlayerScreen(
                                         val message = if (saved != null) {
                                             "Saved clip: ${saved.name}"
                                         } else {
-                                            "Recording stopped"
+                                            "No video frames captured"
                                         }
                                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                     }
@@ -519,23 +620,23 @@ fun LivePlayerScreen(
             PtzControlPanel(
                 isLocked = isPtzLocked,
                 onToggleLock = { locked -> isPtzLocked = locked },
-                presets = camera.presets,
+                presets = targetCamera.presets,
                 compactMode = expandedView,
                 onMoveStart = { x, y ->
                     scope.launch {
-                        onvifClient.continuousMove(camera, x, y, preferWan = useWanEndpoint).onFailure {
+                        onvifClient.continuousMove(targetCamera, x, y, preferWan = useWanEndpoint).onFailure {
                             Toast.makeText(context, "PTZ move failed: ${it.message}", Toast.LENGTH_SHORT).show()
                         }
                     }
                 },
                 onMoveStop = {
                     scope.launch {
-                        onvifClient.stop(camera, preferWan = useWanEndpoint)
+                        onvifClient.stop(targetCamera, preferWan = useWanEndpoint)
                     }
                 },
                 onAddPreset = { label ->
                     scope.launch {
-                        onvifClient.setPreset(camera, label, preferWan = useWanEndpoint)
+                        onvifClient.setPreset(targetCamera, label, preferWan = useWanEndpoint)
                             .onSuccess { token ->
                                 onAddPreset(PtzPreset(token = token, name = label))
                                 Toast.makeText(context, "Saved preset: $label", Toast.LENGTH_SHORT).show()
@@ -547,7 +648,7 @@ fun LivePlayerScreen(
                 },
                 onGotoPreset = { preset ->
                     scope.launch {
-                        onvifClient.gotoPreset(camera, preset.token, preferWan = useWanEndpoint)
+                        onvifClient.gotoPreset(targetCamera, preset.token, preferWan = useWanEndpoint)
                             .onSuccess {
                                 Toast.makeText(context, "Moving to ${preset.name}", Toast.LENGTH_SHORT).show()
                             }
@@ -561,13 +662,213 @@ fun LivePlayerScreen(
                 },
                 onDeletePreset = { preset ->
                     scope.launch {
-                        onvifClient.removePreset(camera, preset.token, preferWan = useWanEndpoint)
+                        onvifClient.removePreset(targetCamera, preset.token, preferWan = useWanEndpoint)
                         onDeletePreset(preset.token)
                     }
                 }
             )
 
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun CameraGridSection(
+    gridCameras: List<CameraConfig>,
+    activeCameraId: String,
+    activePlayer: VlcMediaPlayer,
+    activeLibVlc: LibVLC,
+    activeLayoutRef: VLCVideoLayout?,
+    onActiveLayoutCreated: (VLCVideoLayout) -> Unit,
+    isBuffering: Boolean,
+    errorText: String?,
+    onSelectGridCamera: (CameraConfig) -> Unit
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        val rows = if (gridCameras.size <= 2) {
+            listOf(gridCameras)
+        } else {
+            gridCameras.chunked(2)
+        }
+
+        rows.forEach { rowCams ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (gridCameras.size <= 2) 220.dp else 185.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowCams.forEach { cam ->
+                    val isActive = cam.id == activeCameraId
+                    val preferWan = cam.wanHost.isNotBlank() && !isConnectedToLocalWiFi(context)
+                    val camUrl = remember(cam, preferWan) {
+                        cam.buildRtspUrl(lensIndex = 1, highQuality = false, preferWan = preferWan)
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color.Black,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clickable { onSelectGridCamera(cam) }
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (isActive) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        VLCVideoLayout(ctx).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            onActiveLayoutCreated(this)
+                                        }
+                                    },
+                                    update = { view ->
+                                        if (activeLayoutRef !== view) {
+                                            onActiveLayoutCreated(view)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                if (isBuffering) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .align(Alignment.Center),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                errorText?.let { err ->
+                                    Text(
+                                        text = err,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier
+                                            .align(Alignment.Center)
+                                            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                            .padding(6.dp)
+                                    )
+                                }
+                            } else {
+                                var tileBuffering by remember(camUrl) { mutableStateOf(true) }
+                                var tileError by remember(camUrl) { mutableStateOf(false) }
+                                var tileLayout by remember(camUrl) { mutableStateOf<VLCVideoLayout?>(null) }
+                                val tilePlayer = remember(activeLibVlc, camUrl) {
+                                    VlcMediaPlayer(activeLibVlc)
+                                }
+
+                                DisposableEffect(tilePlayer, camUrl) {
+                                    val listener = VlcMediaPlayer.EventListener { event ->
+                                        mainHandler.post {
+                                            when (event.type) {
+                                                VlcMediaPlayer.Event.Playing,
+                                                VlcMediaPlayer.Event.Vout,
+                                                VlcMediaPlayer.Event.TimeChanged -> {
+                                                    tileBuffering = false
+                                                    tileError = false
+                                                }
+                                                VlcMediaPlayer.Event.EncounteredError -> {
+                                                    tileBuffering = false
+                                                    tileError = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tilePlayer.setEventListener(listener)
+                                    onDispose {
+                                        tilePlayer.stop()
+                                        tilePlayer.detachViews()
+                                        tilePlayer.setEventListener(null)
+                                        tilePlayer.release()
+                                    }
+                                }
+
+                                LaunchedEffect(tileLayout, camUrl, cam.preferredTransport) {
+                                    val vOut = tileLayout ?: return@LaunchedEffect
+                                    tileBuffering = true
+                                    tileError = false
+                                    tilePlayer.detachViews()
+                                    tilePlayer.attachViews(vOut, null, false, false)
+                                    val media = Media(activeLibVlc, Uri.parse(camUrl))
+                                    if (cam.preferredTransport == TransportProtocol.TCP) {
+                                        media.addOption(":rtsp-tcp")
+                                    }
+                                    tilePlayer.media = media
+                                    media.release()
+                                    tilePlayer.play()
+                                }
+
+                                AndroidView(
+                                    factory = { ctx ->
+                                        VLCVideoLayout(ctx).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            tileLayout = this
+                                        }
+                                    },
+                                    update = { view -> tileLayout = view },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+
+                                if (tileBuffering) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .align(Alignment.Center),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (tileError) {
+                                    Text(
+                                        text = "No signal",
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier
+                                            .align(Alignment.Center)
+                                            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                            .padding(6.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                color = if (isActive) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                } else {
+                                    Color.Black.copy(alpha = 0.65f)
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(6.dp)
+                            ) {
+                                Text(
+                                    text = if (isActive) "${cam.name} (PTZ/Rec)" else cam.name,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                if (rowCams.size == 1 && gridCameras.size > 2) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
         }
     }
 }
