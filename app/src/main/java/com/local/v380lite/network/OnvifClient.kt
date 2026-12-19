@@ -213,18 +213,25 @@ class OnvifClient {
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GetPresets",
                 bodyXml = getPresetsBody
             )
-            val tokensFromCamera = Regex("""<(?:[a-zA-Z0-9_-]+:)?Preset[^>]*\btoken="([^"]+)"""")
-                .findAll(xml)
-                .mapNotNull { it.groupValues.getOrNull(1)?.trim() }
-                .filter { it.isNotBlank() }
-                .toList()
-            val namesFromCamera = Regex("""<(?:[a-zA-Z0-9_-]+:)?Preset[^>]*\btoken="([^"]+)"[^>]*>.*?<(?:[a-zA-Z0-9_-]+:)?Name[^>]*>([^<]+)</""", RegexOption.DOT_MATCHES_ALL)
-                .mapNotNull {
-                    val tok = it.groupValues.getOrNull(1)?.trim()
-                    val nm = it.groupValues.getOrNull(2)?.trim()
-                    if (!tok.isNullOrBlank() && !nm.isNullOrBlank()) nm to tok else null
+            val tokensFromCamera = mutableListOf<String>()
+            for (match in Regex("""<(?:[a-zA-Z0-9_-]+:)?Preset[^>]*\btoken="([^"]+)"""").findAll(xml)) {
+                val tok = match.groupValues.getOrNull(1)?.trim().orEmpty()
+                if (tok.isNotBlank()) tokensFromCamera.add(tok)
+            }
+
+            val namesFromCamera = mutableMapOf<String, String>()
+            val presetBlockRegex = Regex(
+                """<(?:[a-zA-Z0-9_-]+:)?Preset[^>]*\btoken="([^"]+)"[^>]*>(.*?)</(?:[a-zA-Z0-9_-]+:)?Preset>""",
+                RegexOption.DOT_MATCHES_ALL
+            )
+            for (match in presetBlockRegex.findAll(xml)) {
+                val tok = match.groupValues.getOrNull(1)?.trim().orEmpty()
+                val block = match.groupValues.getOrNull(2).orEmpty()
+                val nm = extractTagValue(block, "Name")?.trim().orEmpty()
+                if (tok.isNotBlank() && nm.isNotBlank()) {
+                    namesFromCamera[nm] = tok
                 }
-                .toMap()
+            }
 
             if (matchingSaved != null) {
                 namesFromCamera[matchingSaved.name]?.let { result.add(it) }
