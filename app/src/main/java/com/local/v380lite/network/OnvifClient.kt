@@ -18,7 +18,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 class OnvifClient {
 
-    private val profileTokenCache = ConcurrentHashMap<String, String>()
+    private data class EndpointInfo(
+        val profileToken: String,
+        val ptzServiceUrl: String?
+    )
+
+    private val endpointCache = ConcurrentHashMap<String, EndpointInfo>()
 
     suspend fun continuousMove(
         camera: CameraConfig,
@@ -27,19 +32,19 @@ class OnvifClient {
         preferWan: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera, preferWan)
+            val endpoint = resolveEndpoint(camera, preferWan)
             val body = """
                 <tptz:ContinuousMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
-                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
                     <tptz:Velocity>
                         <tt:PanTilt x="$xVelocity" y="$yVelocity"/>
                     </tptz:Velocity>
                 </tptz:ContinuousMove>
             """.trimIndent()
-            sendSoapWithFallback(
+            sendPtzSoap(
                 camera = camera,
                 preferWan = preferWan,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                endpoint = endpoint,
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove",
                 bodyXml = body
             )
@@ -52,18 +57,18 @@ class OnvifClient {
         preferWan: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera, preferWan)
+            val endpoint = resolveEndpoint(camera, preferWan)
             val body = """
                 <tptz:Stop xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
-                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
                     <tptz:PanTilt>true</tptz:PanTilt>
                     <tptz:Zoom>true</tptz:Zoom>
                 </tptz:Stop>
             """.trimIndent()
-            sendSoapWithFallback(
+            sendPtzSoap(
                 camera = camera,
                 preferWan = preferWan,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                endpoint = endpoint,
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/Stop",
                 bodyXml = body
             )
@@ -77,17 +82,17 @@ class OnvifClient {
         preferWan: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera, preferWan)
+            val endpoint = resolveEndpoint(camera, preferWan)
             val body = """
                 <tptz:SetPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
-                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
                     <tptz:PresetName>${escapeXml(presetName)}</tptz:PresetName>
                 </tptz:SetPreset>
             """.trimIndent()
-            val response = sendSoapWithFallback(
+            val response = sendPtzSoap(
                 camera = camera,
                 preferWan = preferWan,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                endpoint = endpoint,
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/SetPreset",
                 bodyXml = body
             )
@@ -103,24 +108,54 @@ class OnvifClient {
         preferWan: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera, preferWan)
-            val body = """
-                <tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
-                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
-                    <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
-                    <tptz:Speed>
-                        <tt:PanTilt x="0.5" y="0.5"/>
-                    </tptz:Speed>
-                </tptz:GotoPreset>
-            """.trimIndent()
-            sendSoapWithFallback(
-                camera = camera,
-                preferWan = preferWan,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
-                soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
-                bodyXml = body
-            )
-            Unit
+            val endpoint = resolveEndpoint(camera, preferWan)
+            val candidates = buildPresetTokenCandidates(camera, endpoint, presetToken)
+            var lastError: Exception? = null
+
+            for (candidateToken in candidates) {
+                try {
+                    val bodyWithSpeed = """
+                        <tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
+                            <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
+                            <tptz:PresetToken>${escapeXml(candidateToken)}</tptz:PresetToken>
+                            <tptz:Speed>
+                                <tt:PanTilt x="0.5" y="0.5"/>
+                            </tptz:Speed>
+                        </tptz:GotoPreset>
+                    """.trimIndent()
+                    val response = sendPtzSoap(
+                        camera = camera,
+                        preferWan = preferWan,
+                        endpoint = endpoint,
+                        soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
+                        bodyXml = bodyWithSpeed
+                    )
+                    if (!containsSoapFault(response)) {
+                        return@runCatching Unit
+                    }
+
+                    val bodyWithoutSpeed = """
+                        <tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
+                            <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
+                            <tptz:PresetToken>${escapeXml(candidateToken)}</tptz:PresetToken>
+                        </tptz:GotoPreset>
+                    """.trimIndent()
+                    val retryResp = sendPtzSoap(
+                        camera = camera,
+                        preferWan = preferWan,
+                        endpoint = endpoint,
+                        soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
+                        bodyXml = bodyWithoutSpeed
+                    )
+                    if (!containsSoapFault(retryResp)) {
+                        return@runCatching Unit
+                    }
+                    lastError = IllegalStateException(extractSoapFaultReason(retryResp) ?: "GotoPreset fault")
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            throw lastError ?: IllegalStateException("Camera rejected GotoPreset")
         }
     }
 
@@ -130,17 +165,17 @@ class OnvifClient {
         preferWan: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val token = resolveProfileToken(camera, preferWan)
+            val endpoint = resolveEndpoint(camera, preferWan)
             val body = """
                 <tptz:RemovePreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
-                    <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+                    <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
                     <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
                 </tptz:RemovePreset>
             """.trimIndent()
-            sendSoapWithFallback(
+            sendPtzSoap(
                 camera = camera,
                 preferWan = preferWan,
-                paths = listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"),
+                endpoint = endpoint,
                 soapAction = "http://www.onvif.org/ver20/ptz/wsdl/RemovePreset",
                 bodyXml = body
             )
@@ -148,11 +183,86 @@ class OnvifClient {
         }
     }
 
-    private fun resolveProfileToken(camera: CameraConfig, preferWan: Boolean): String {
+    private fun buildPresetTokenCandidates(
+        camera: CameraConfig,
+        endpoint: EndpointInfo,
+        savedToken: String
+    ): List<String> {
+        val result = linkedSetOf<String>()
+        result.add(savedToken)
+        savedToken.removePrefix("Preset").removePrefix("preset_").removePrefix("preset").trim('_')
+            .takeIf { it.isNotBlank() }?.let { result.add(it) }
+
+        val matchingSaved = camera.presets.firstOrNull { it.token == savedToken }
+        val indexInSaved = camera.presets.indexOfFirst { it.token == savedToken }
+        if (indexInSaved >= 0) {
+            result.add((indexInSaved + 1).toString())
+            result.add(indexInSaved.toString())
+        }
+
+        try {
+            val getPresetsBody = """
+                <tptz:GetPresets xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">
+                    <tptz:ProfileToken>${escapeXml(endpoint.profileToken)}</tptz:ProfileToken>
+                </tptz:GetPresets>
+            """.trimIndent()
+            val xml = sendPtzSoap(
+                camera = camera,
+                preferWan = false,
+                endpoint = endpoint,
+                soapAction = "http://www.onvif.org/ver20/ptz/wsdl/GetPresets",
+                bodyXml = getPresetsBody
+            )
+            val tokensFromCamera = Regex("""<(?:[a-zA-Z0-9_-]+:)?Preset[^>]*\btoken="([^"]+)"""")
+                .findAll(xml)
+                .mapNotNull { it.groupValues.getOrNull(1)?.trim() }
+                .filter { it.isNotBlank() }
+                .toList()
+            val namesFromCamera = Regex("""<(?:[a-zA-Z0-9_-]+:)?Preset[^>]*\btoken="([^"]+)"[^>]*>.*?<(?:[a-zA-Z0-9_-]+:)?Name[^>]*>([^<]+)</""", RegexOption.DOT_MATCHES_ALL)
+                .mapNotNull {
+                    val tok = it.groupValues.getOrNull(1)?.trim()
+                    val nm = it.groupValues.getOrNull(2)?.trim()
+                    if (!tok.isNullOrBlank() && !nm.isNullOrBlank()) nm to tok else null
+                }
+                .toMap()
+
+            if (matchingSaved != null) {
+                namesFromCamera[matchingSaved.name]?.let { result.add(it) }
+            }
+            if (indexInSaved >= 0 && indexInSaved < tokensFromCamera.size) {
+                result.add(tokensFromCamera[indexInSaved])
+            }
+            result.addAll(tokensFromCamera)
+        } catch (_: Exception) {
+        }
+
+        return result.toList()
+    }
+
+    private fun resolveEndpoint(camera: CameraConfig, preferWan: Boolean): EndpointInfo {
         val cacheKey = "${camera.id}_${if (preferWan) "wan" else "lan"}"
-        profileTokenCache[cacheKey]?.let { return it }
-        val body = """<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>"""
+        endpointCache[cacheKey]?.let { return it }
+
+        var ptzXAddr: String? = null
+        try {
+            val capsBody = """
+                <tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+                    <tds:Category>All</tds:Category>
+                </tds:GetCapabilities>
+            """.trimIndent()
+            val capsXml = sendSoapWithFallback(
+                camera = camera,
+                preferWan = preferWan,
+                paths = listOf("/onvif/device_service"),
+                soapAction = "http://www.onvif.org/ver10/device/wsdl/GetCapabilities",
+                bodyXml = capsBody
+            )
+            ptzXAddr = extractPtzXAddr(capsXml)
+        } catch (_: Exception) {
+        }
+
         val token = try {
+            val body = """<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>"""
             val response = sendSoapWithFallback(
                 camera = camera,
                 preferWan = preferWan,
@@ -166,8 +276,47 @@ class OnvifClient {
         } catch (_: Exception) {
             "Profile_1"
         }
-        profileTokenCache[cacheKey] = token
-        return token
+
+        val info = EndpointInfo(profileToken = token, ptzServiceUrl = ptzXAddr)
+        endpointCache[cacheKey] = info
+        return info
+    }
+
+    private fun extractPtzXAddr(xml: String): String? {
+        val ptzBlockRegex = Regex("""<(?:[a-zA-Z0-9_-]+:)?PTZ\b[^>]*>(.*?)</(?:[a-zA-Z0-9_-]+:)?PTZ>""", RegexOption.DOT_MATCHES_ALL)
+        val ptzBlock = ptzBlockRegex.find(xml)?.groupValues?.getOrNull(1) ?: return null
+        return extractTagValue(ptzBlock, "XAddr")
+    }
+
+    private fun sendPtzSoap(
+        camera: CameraConfig,
+        preferWan: Boolean,
+        endpoint: EndpointInfo,
+        soapAction: String,
+        bodyXml: String
+    ): String {
+        val host = camera.effectiveHost(preferWan)
+        val primaryPort = camera.effectiveOnvifPort(preferWan)
+        val paths = linkedSetOf<String>()
+        endpoint.ptzServiceUrl?.let { rawUrl ->
+            runCatching {
+                val parsed = URL(rawUrl)
+                val p = parsed.path.orEmpty()
+                val q = parsed.query?.let { "?$it" }.orEmpty()
+                if (p.isNotBlank()) paths.add("$p$q")
+            }
+        }
+        paths.addAll(listOf("/onvif/ptz_service", "/onvif/device_service", "/onvif/PTZ"))
+
+        return sendSoapWithFallback(
+            camera = camera,
+            preferWan = preferWan,
+            paths = paths.toList(),
+            soapAction = soapAction,
+            bodyXml = bodyXml,
+            preferredPort = primaryPort,
+            hostOverride = host
+        )
     }
 
     private fun sendSoapWithFallback(
@@ -175,10 +324,12 @@ class OnvifClient {
         preferWan: Boolean,
         paths: List<String>,
         soapAction: String,
-        bodyXml: String
+        bodyXml: String,
+        preferredPort: Int? = null,
+        hostOverride: String? = null
     ): String {
-        val host = camera.effectiveHost(preferWan)
-        val primaryPort = camera.effectiveOnvifPort(preferWan)
+        val host = hostOverride ?: camera.effectiveHost(preferWan)
+        val primaryPort = preferredPort ?: camera.effectiveOnvifPort(preferWan)
         val ports = linkedSetOf(primaryPort, 80)
         var lastError: Exception? = null
 
@@ -200,6 +351,14 @@ class OnvifClient {
             }
         }
         throw lastError ?: IllegalStateException("ONVIF request failed")
+    }
+
+    private fun containsSoapFault(xml: String): Boolean {
+        return xml.contains(":Fault", ignoreCase = true) || xml.contains("<Fault", ignoreCase = true)
+    }
+
+    private fun extractSoapFaultReason(xml: String): String? {
+        return extractTagValue(xml, "Text") ?: extractTagValue(xml, "Reason")
     }
 
     private fun executeSoapRequest(
@@ -280,6 +439,11 @@ class OnvifClient {
     }
 
     private fun buildSoapEnvelope(username: String, password: String, bodyXml: String): String {
+        val wsseNs = "urn:oasis:names:tc:wss:2004:01:oasis-200401-wss-wssecurity-secext-1.0.xsd"
+        val wsuNs = "urn:oasis:names:tc:wss:2004:01:oasis-200401-wss-wssecurity-utility-1.0.xsd"
+        val passwordDigestType = "#PasswordDigest"
+        val base64Type = "#Base64Binary"
+
         val securityHeader = if (username.isNotBlank()) {
             val nonceBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val created = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
@@ -295,11 +459,11 @@ class OnvifClient {
 
             """
             <s:Header>
-                <wsse:Security s:mustUnderstand="1" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+                <wsse:Security s:mustUnderstand="1" xmlns:wsse="$wsseNs" xmlns:wsu="$wsuNs">
                     <wsse:UsernameToken>
                         <wsse:Username>${escapeXml(username)}</wsse:Username>
-                        <wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">$passwordDigest</wsse:Password>
-                        <wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">$nonceBase64</wsse:Nonce>
+                        <wsse:Password Type="$passwordDigestType">$passwordDigest</wsse:Password>
+                        <wsse:Nonce EncodingType="$base64Type">$nonceBase64</wsse:Nonce>
                         <wsu:Created>$created</wsu:Created>
                     </wsse:UsernameToken>
                 </wsse:Security>
